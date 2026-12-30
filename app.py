@@ -1,0 +1,248 @@
+#!/usr/bin/env python3
+"""PITA Stream System: on-demand TS/HLS/MPD -> HLS rebroadcaster.
+Stdlib only + ffmpeg. Channels registry in channels.json (private).
+Public: /<slug>/index.m3u8  Admin: /admin (token via ADMIN_TOKEN env).
+"""
+import json, os, re, shutil, subprocess, threading, time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlparse, parse_qs
+
+BASE = os.path.dirname(os.path.abspath(__file__))
+REG = os.path.join(BASE, "channels.json")
+OUT = os.path.join(BASE, "hls")
+PORT = int(os.environ.get("PORT", "8080"))
+ADMIN_TOKEN = os.environ.get("ADMIN_TOKEN", "")
+MAX_CONCURRENT = int(os.environ.get("MAX_CONCURRENT", "6"))
+IDLE_STOP = int(os.environ.get("IDLE_STOP_SECONDS", "180"))
+SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+
+def tool(name):
+    for cand in (os.path.join(BASE, "bin", name + ".exe"),
+                 os.path.join(BASE, "bin", name),
+                 os.path.join(BASE, name + ".exe")):
+        if os.path.exists(cand):
+            return cand
+    return name
+
+lock = threading.Lock()
+procs = {}      # slug -> subprocess.Popen
+last_seen = {}  # slug -> timestamp of last playlist/segment request
+health = {}     # slug -> {"ok": bool, "at": ts, "note": str}
+
+def load():
+    try:
+        with open(REG, encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, list) else []
+    except Exception:
+        return []
+
+def save(channels):
+    tmp = REG + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(channels, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, REG)
+
+def find(slug):
+    for c in load():
+        if c.get("slug") == slug:
+            return c
+    return None
+
+def start(slug):
+    with lock:
+        p = procs.get(slug)
+        if p and p.poll() is None:
+            last_seen[slug] = time.time()
+            return True, "running"
+        running = sum(1 for x in procs.values() if x.poll() is None)
+        if running >= MAX_CONCURRENT:
+            return False, f"max concurrent ({MAX_CONCURRENT}) reached"
+        ch = find(slug)
+        if not ch or not ch.get("source"):
+            return False, "channel not found"
+        outdir = os.path.join(OUT, slug)
+        shutil.rmtree(outdir, ignore_errors=True)
+        os.makedirs(outdir, exist_ok=True)
+        cmd = [tool("ffmpeg"), "-nostdin", "-loglevel", "error",
+               "-reconnect", "1", "-reconnect_streamed", "1",
+               "-reconnect_delay_max", "5",
+               "-i", ch["source"],
+               "-c", "copy", "-f", "hls", "-hls_time", "4",
+               "-hls_list_size", "6",
+               "-hls_flags", "delete_segments+omit_endlist+independent_segments+temp_file",
+               "-hls_segment_filename", os.path.join(outdir, f"index{int(time.time())}_%d.ts"),
+               os.path.join(outdir, "index.m3u8")]
+        log = open(os.path.join(outdir, "ffmpeg.log"), "ab")
+        procs[slug] = subprocess.Popen(cmd, stdout=log, stderr=log)
+        last_seen[slug] = time.time()
+        return True, "started"
+
+def stop(slug):
+    with lock:
+        p = procs.pop(slug, None)
+        if p and p.poll() is None:
+            p.terminate()
+            try:
+                p.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                p.kill()
+        shutil.rmtree(os.path.join(OUT, slug), ignore_errors=True)
+
+def reaper():
+    while True:
+        time.sleep(20)
+        now = time.time()
+        for slug in list(procs):
+            p = procs.get(slug)
+            if p and p.poll() is not None:
+                procs.pop(slug, None)
+            elif now - last_seen.get(slug, now) > IDLE_STOP:
+                stop(slug)
+
+def check_source(ch):
+    """Probe source with ffprobe (short). Returns (ok, note)."""
+    try:
+        r = subprocess.run(
+            [tool("ffmpeg"), "-v", "error", "-i", ch["source"],
+             "-t", "1", "-f", "null", "-"],
+            capture_output=True, text=True, timeout=25)
+        ok = r.returncode == 0
+        return ok, ("ok" if ok else "no video stream / unreachable")
+    except Exception as e:
+        return False, type(e).__name__
+
+def health_loop():
+    while True:
+        for ch in load():
+            ok, note = check_source(ch)
+            health[ch["slug"]] = {"ok": ok, "at": int(time.time()), "note": note}
+        time.sleep(900)
+
+ADMIN_HTML = """<!doctype html><html lang=ar dir=rtl><meta charset=utf-8>
+<title>إدارة القنوات</title>
+<style>body{font-family:system-ui;background:#0b1220;color:#e8eef7;margin:24px}
+input,button{padding:8px;border-radius:8px;border:1px solid #334;background:#131c2e;color:#fff}
+table{width:100%;border-collapse:collapse}td,th{padding:8px;border-bottom:1px solid #223;text-align:right}
+.ok{color:#4ade80}.bad{color:#f87171}</style>
+<h2>إدارة قنوات البث</h2>
+<p>رمز الإدارة: <input id=tok type=password> <button onclick=load()>عرض</button></p>
+<table><thead><tr><th>الاسم</th><th>المسار</th><th>الحالة</th><th>يعمل الآن</th><th></th></tr></thead>
+<tbody id=rows></tbody></table>
+<h3>إضافة / تعديل</h3>
+<p><input id=name placeholder="اسم القناة"> <input id=slug placeholder="slug">
+<input id=source placeholder="رابط المصدر TS/HLS/MPD" size=50>
+<button onclick=save()>حفظ</button></p>
+<script>
+const H=()=>({'X-Admin-Token':tok.value,'Content-Type':'application/json'});
+async function load(){const r=await fetch('api/channels',{headers:H()});
+ const d=await r.json();if(!r.ok){alert('الرمز غير صحيح أو مرفوض');return}rows.innerHTML=d.map(c=>`<tr><td>${c.name}</td>
+ <td>/${c.slug}/index.m3u8</td>
+ <td class=${c.health&&c.health.ok?'ok':'bad'}>${c.health?c.health.note:'لم يُفحص'}</td>
+ <td>${c.running?'نعم':'لا'}</td>
+ <td><button onclick="del('${c.slug}')">حذف</button></td></tr>`).join('')}
+async function save(){const r=await fetch('api/channels',{method:'POST',headers:H(),
+ body:JSON.stringify({name:name.value,slug:slug.value.trim().toLowerCase(),source:source.value.trim()})});
+ const d=await r.json();if(!r.ok){alert('لم يُحفظ: '+(d.error||r.status));return}
+ alert('حُفظت القناة: '+d.url);load()}
+async function del(s){if(confirm('حذف '+s+'؟')){await fetch('api/channels/'+s,
+ {method:'DELETE',headers:H()});load()}}
+</script></html>"""
+
+class H(BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+
+    def send_bytes(self, code, body, ctype="application/json; charset=utf-8"):
+        if isinstance(body, (dict, list)):
+            body = json.dumps(body, ensure_ascii=False).encode()
+        elif isinstance(body, str):
+            body = body.encode()
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def admin_ok(self):
+        return bool(ADMIN_TOKEN) and (self.headers.get("X-Admin-Token") or '').strip() == ADMIN_TOKEN.strip()
+
+    def do_GET(self):
+        path = urlparse(self.path).path
+        if path == "/":
+            return self.send_bytes(200, {"service": "pita-stream-system",
+                "channels": [c["slug"] for c in load()]})
+        if path == "/admin":
+            return self.send_bytes(200, ADMIN_HTML, "text/html; charset=utf-8")
+        if path == "/api/channels":
+            if not self.admin_ok():
+                return self.send_bytes(401, {"error": "admin token required"})
+            out = []
+            for c in load():
+                p = procs.get(c["slug"])
+                out.append({**c, "running": bool(p and p.poll() is None),
+                            "health": health.get(c["slug"])})
+            return self.send_bytes(200, out)
+        m = re.match(r"^/([a-z0-9_-]+)/(index\.m3u8|index[\d_]+\.ts)$", path)
+        if m:
+            slug, fname = m.groups()
+            if not find(slug):
+                return self.send_bytes(404, {"error": "channel not found"})
+            ok, note = start(slug)
+            if not ok:
+                return self.send_bytes(503, {"error": note})
+            last_seen[slug] = time.time()
+            fpath = os.path.join(OUT, slug, fname)
+            for _ in range(40):  # wait up to ~20s for first segments
+                if os.path.exists(fpath) and os.path.getsize(fpath) > 0:
+                    break
+                time.sleep(0.5)
+            if not os.path.exists(fpath):
+                return self.send_bytes(502, {"error": "source not producing segments"})
+            with open(fpath, "rb") as f:
+                data = f.read()
+            ctype = ("application/vnd.apple.mpegurl" if fname.endswith(".m3u8")
+                     else "video/mp2t")
+            return self.send_bytes(200, data, ctype)
+        return self.send_bytes(404, {"error": "not found"})
+
+    def do_POST(self):
+        if urlparse(self.path).path != "/api/channels":
+            return self.send_bytes(404, {"error": "not found"})
+        if not self.admin_ok():
+            return self.send_bytes(401, {"error": "admin token required"})
+        try:
+            body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
+        except Exception:
+            return self.send_bytes(400, {"error": "bad json"})
+        slug = (body.get("slug") or "").strip().lower()
+        if not SLUG_RE.match(slug) or not body.get("source"):
+            return self.send_bytes(400, {"error": "slug (a-z0-9_-) and source required"})
+        channels = [c for c in load() if c.get("slug") != slug]
+        channels.append({"name": body.get("name") or slug, "slug": slug,
+                         "source": body["source"].strip()})
+        save(channels)
+        stop(slug)  # restart with new source on next request
+        return self.send_bytes(200, {"saved": slug, "url": f"/{slug}/index.m3u8"})
+
+    def do_DELETE(self):
+        m = re.match(r"^/api/channels/([a-z0-9_-]+)$", urlparse(self.path).path)
+        if not m:
+            return self.send_bytes(404, {"error": "not found"})
+        if not self.admin_ok():
+            return self.send_bytes(401, {"error": "admin token required"})
+        slug = m.group(1)
+        save([c for c in load() if c.get("slug") != slug])
+        stop(slug)
+        return self.send_bytes(200, {"deleted": slug})
+
+if __name__ == "__main__":
+    os.makedirs(OUT, exist_ok=True)
+    if not os.path.exists(REG):
+        save([])
+    threading.Thread(target=reaper, daemon=True).start()
+    threading.Thread(target=health_loop, daemon=True).start()
+    print(f"pita-stream-system on :{PORT} max={MAX_CONCURRENT} idle={IDLE_STOP}s")
+    ThreadingHTTPServer(("0.0.0.0", PORT), H).serve_forever()
