@@ -151,6 +151,10 @@ async function save(){const r=await fetch('api/channels',{method:'POST',headers:
  body:JSON.stringify({name:name.value,slug:slug.value.trim().toLowerCase(),source:source.value.trim()})});
  const d=await r.json();if(!r.ok){alert('لم يُحفظ: '+(d.error||r.status));return}
  alert('حُفظت القناة: '+d.url);load()}
+function copyLink(slug){const base=location.href.replace(/admin.*$/,'');
+ const link=base+slug+'/index.m3u8';
+ navigator.clipboard.writeText(link).then(()=>alert('نُسخ الرابط:\n'+link),
+ ()=>prompt('انسخ الرابط يدويًا:',link))}
 async function imp(){const r=await fetch('api/import',{method:'POST',headers:H(),
  body:JSON.stringify({text:bulk.value})});const d=await r.json();
  if(!r.ok){alert('فشل الاستيراد: '+(d.error||r.status));return}
