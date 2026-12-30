@@ -100,7 +100,14 @@ def reaper():
             if p and p.poll() is not None:
                 procs.pop(slug, None)
             elif now - last_seen.get(slug, now) > IDLE_STOP:
-                stop(slug)
+                ch = find(slug)
+                if not (ch and ch.get("warm")):
+                    stop(slug)
+        for ch in load():
+            if ch.get("warm"):
+                p = procs.get(ch["slug"])
+                if not p or p.poll() is not None:
+                    start(ch["slug"])
 
 def check_source(ch):
     """Probe source with ffprobe (short). Returns (ok, note)."""
@@ -150,7 +157,7 @@ async function load(){msg.textContent='جارٍ التحميل…';try{const r=a
  <td>/${c.slug}/index.m3u8</td>
  <td class=${c.health&&c.health.ok?'ok':'bad'}>${c.health?c.health.note:'لم يُفحص'}</td>
  <td>${c.running?'نعم':'لا'}</td>
- <td><button onclick=\"copyLink(\'${c.slug}\')\">نسخ رابط البث</button> <button onclick=\"edit('${c.slug}')\">تعديل</button> <button onclick="del('${c.slug}')">حذف</button></td></tr>`).join('')}catch(e){msg.textContent='تعذر الاتصال بالخادم: '+e}}
+ <td><button onclick=\"copyLink(\'${c.slug}\')\">نسخ رابط البث</button> <button onclick=\"edit('${c.slug}')\">تعديل</button> <button onclick=\"warm('${c.slug}')\">${c.warm?'دافئة ✓':'إبقاء دافئة'}</button> <button onclick="del('${c.slug}')">حذف</button></td></tr>`).join('')}catch(e){msg.textContent='تعذر الاتصال بالخادم: '+e}}
 let editing=null, cache=[];
 async function edit(slug){const c=cache.find(x=>x.slug===slug);if(!c)return;
  editing=slug;name.value=c.name;slugEl.value=c.slug;source.value=c.source;
@@ -179,6 +186,9 @@ async function importList(){const f=impFile.files[0];
  const r=await fetch('api/import',{method:'POST',headers:H(),
   body:JSON.stringify({text:lines})});const d=await r.json();
  msg.textContent='استُوردت '+d.added+' قناة، وتُرك '+d.skipped;load()}
+async function warm(slug){const r=await fetch('api/warm',{method:'POST',headers:H(),
+ body:JSON.stringify({slug})});const d=await r.json();
+ msg.textContent=d.warm?'القناة دافئة الآن وتفتح فورًا':'أُلغي الإبقاء الدافئ';load()}
 async function imp(){const r=await fetch('api/import',{method:'POST',headers:H(),
  body:JSON.stringify({text:bulk.value})});const d=await r.json();
  if(!r.ok){alert('فشل الاستيراد: '+(d.error||r.status));return}
@@ -251,6 +261,24 @@ class H(BaseHTTPRequestHandler):
         return self.send_bytes(404, {"error": "not found"})
 
     def do_POST(self):
+        if urlparse(self.path).path == "/api/warm":
+            if not self.admin_ok():
+                return self.send_bytes(401, {"error": "admin token required"})
+            n = int(self.headers.get("Content-Length", 0))
+            try:
+                slug = json.loads(self.rfile.read(n)).get("slug", "")
+            except Exception:
+                return self.send_bytes(400, {"error": "bad json"})
+            chans = load(); found = None
+            for c in chans:
+                if c["slug"] == slug:
+                    c["warm"] = not c.get("warm"); found = c
+            if not found:
+                return self.send_bytes(404, {"error": "channel not found"})
+            save(chans)
+            if found["warm"]:
+                start(slug)
+            return self.send_bytes(200, {"slug": slug, "warm": found["warm"]})
         if urlparse(self.path).path == "/api/import":
             if not self.admin_ok():
                 return self.send_bytes(401, {"error": "admin token required"})
