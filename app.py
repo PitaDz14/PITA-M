@@ -153,7 +153,7 @@ async function save(){const r=await fetch('api/channels',{method:'POST',headers:
  alert('حُفظت القناة: '+d.url);load()}
 function copyLink(slug){const base=location.href.replace(/admin.*$/,'');
  const link=base+slug+'/index.m3u8';
- navigator.clipboard.writeText(link).then(()=>alert('نُسخ الرابط:\n'+link),
+ navigator.clipboard.writeText(link).then(()=>alert('نُسخ الرابط: '+link),
  ()=>prompt('انسخ الرابط يدويًا:',link))}
 async function imp(){const r=await fetch('api/import',{method:'POST',headers:H(),
  body:JSON.stringify({text:bulk.value})});const d=await r.json();
