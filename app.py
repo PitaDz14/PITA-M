@@ -66,7 +66,7 @@ def start(slug):
         os.makedirs(outdir, exist_ok=True)
         cmd = [tool("ffmpeg"), "-nostdin", "-loglevel", "error",
                "-reconnect", "1", "-reconnect_streamed", "1",
-               "-reconnect_delay_max", "5",
+               "-reconnect_delay_max", "5", "-reconnect_on_network_error", "1", "-reconnect_on_http_error", "4xx,5xx", "-rw_timeout", "15000000",
                "-fflags", "+genpts+discardcorrupt",
                "-i", ch["source"],
                "-c", "copy", "-avoid_negative_ts", "make_zero",
@@ -135,6 +135,10 @@ table{width:100%;border-collapse:collapse}td,th{padding:8px;border-bottom:1px so
 <p><input id=name placeholder="اسم القناة"> <input id=slug placeholder="slug">
 <input id=source placeholder="رابط المصدر TS/HLS/MPD" size=50>
 <button onclick=save()>حفظ</button></p>
+<h3>استيراد جماعي</h3>
+<p>سطر لكل قناة بصيغة: الاسم | slug | رابط المصدر</p>
+<p><textarea id=bulk rows=8 cols=80 dir=ltr></textarea></p>
+<p><button onclick=imp()>استيراد الكل</button></p>
 <script>
 const H=()=>({'X-Admin-Token':tok.value,'Content-Type':'application/json'});
 async function load(){const r=await fetch('api/channels',{headers:H()});
@@ -147,6 +151,10 @@ async function save(){const r=await fetch('api/channels',{method:'POST',headers:
  body:JSON.stringify({name:name.value,slug:slug.value.trim().toLowerCase(),source:source.value.trim()})});
  const d=await r.json();if(!r.ok){alert('لم يُحفظ: '+(d.error||r.status));return}
  alert('حُفظت القناة: '+d.url);load()}
+async function imp(){const r=await fetch('api/import',{method:'POST',headers:H(),
+ body:JSON.stringify({text:bulk.value})});const d=await r.json();
+ if(!r.ok){alert('فشل الاستيراد: '+(d.error||r.status));return}
+ alert('استُوردت '+d.added+' قناة، وتُرك '+d.skipped);load()}
 async function del(s){if(confirm('حذف '+s+'؟')){await fetch('api/channels/'+s,
  {method:'DELETE',headers:H()});load()}}
 </script></html>"""
@@ -215,6 +223,26 @@ class H(BaseHTTPRequestHandler):
         return self.send_bytes(404, {"error": "not found"})
 
     def do_POST(self):
+        if urlparse(self.path).path == "/api/import":
+            if not self.admin_ok():
+                return self.send_bytes(401, {"error": "admin token required"})
+            n = int(self.headers.get("Content-Length", 0))
+            try:
+                text = json.loads(self.rfile.read(n)).get("text", "")
+            except Exception:
+                return self.send_bytes(400, {"error": "bad json"})
+            chans = load(); added = skipped = 0
+            for line in text.splitlines():
+                parts = [p.strip() for p in line.split("|")]
+                if len(parts) != 3 or not re.fullmatch(r"[a-z0-9_-]+", parts[1].lower()) \
+                        or not parts[2].startswith(("http://", "https://")):
+                    skipped += 1; continue
+                slug = parts[1].lower()
+                chans = [c for c in chans if c["slug"] != slug]
+                chans.append({"name": parts[0], "slug": slug, "source": parts[2]})
+                added += 1
+            save(chans)
+            return self.send_bytes(200, {"added": added, "skipped": skipped})
         if urlparse(self.path).path != "/api/channels":
             return self.send_bytes(404, {"error": "not found"})
         if not self.admin_ok():
