@@ -152,49 +152,51 @@ table{width:100%;border-collapse:collapse}td,th{padding:8px;border-bottom:1px so
 <p><button onclick=imp()>استيراد الكل</button></p>
 <script>
 const H=()=>({'X-Admin-Token':tok.value,'Content-Type':'application/json'});
-async function load(){msg.textContent='جارٍ التحميل…';try{const r=await fetch('api/channels',{headers:H()});
- const d=await r.json();if(!r.ok){msg.textContent='الرمز غير صحيح أو مرفوض ('+r.status+')';return}msg.textContent='عدد القنوات: '+d.length;cache=d;rows.innerHTML=d.map(c=>`<tr><td>${c.name}</td>
+function busy(t){msg.textContent=t;document.querySelectorAll('button').forEach(b=>b.disabled=true)}
+function done(t){msg.textContent=t;document.querySelectorAll('button').forEach(b=>b.disabled=false)}
+async function load(){busy('جارٍ التحميل…');try{const r=await fetch('api/channels',{headers:H()});
+ const d=await r.json();if(!r.ok){done('الرمز غير صحيح أو مرفوض ('+r.status+')');return}done('عدد القنوات: '+d.length);cache=d;rows.innerHTML=d.map(c=>`<tr><td>${c.name}</td>
  <td>/${c.slug}/index.m3u8</td>
  <td class=${c.health&&c.health.ok?'ok':'bad'}>${c.health?c.health.note:'لم يُفحص'}</td>
  <td>${c.running?'نعم':'لا'}</td>
- <td><button onclick=\"copyLink(\'${c.slug}\')\">نسخ رابط البث</button> <button onclick=\"edit('${c.slug}')\">تعديل</button> <button onclick=\"warm('${c.slug}')\">${c.warm?'دافئة ✓':'إبقاء دافئة'}</button> <button onclick="del('${c.slug}')">حذف</button></td></tr>`).join('')}catch(e){msg.textContent='تعذر الاتصال بالخادم: '+e}}
+ <td><button onclick=\"copyLink(\'${c.slug}\')\">نسخ رابط البث</button> <button onclick=\"edit('${c.slug}')\">تعديل</button> <button onclick=\"warm('${c.slug}')\">${c.warm?'دافئة ✓':'إبقاء دافئة'}</button> <button onclick="del('${c.slug}')">حذف</button></td></tr>`).join('')}catch(e){done('تعذر الاتصال بالخادم: '+e)}}
 let editing=null, cache=[];
 async function edit(slug){const c=cache.find(x=>x.slug===slug);if(!c)return;
  editing=slug;name.value=c.name;slugEl.value=c.slug;source.value=c.source;
  msg.textContent='تعديل: '+slug+' — غيّر ثم اضغط حفظ';window.scrollTo(0,document.body.scrollHeight)}
-async function save(){const r=await fetch('api/channels',{method:'POST',headers:H(),
+async function save(){busy('جارٍ الحفظ…');const r=await fetch('api/channels',{method:'POST',headers:H(),
  body:JSON.stringify({name:name.value,slug:slugEl.value.trim().toLowerCase(),source:source.value.trim()})});
- const d=await r.json();if(!r.ok){alert('لم يُحفظ: '+(d.error||r.status));return}
+ const d=await r.json();if(!r.ok){done('لم يُحفظ: '+(d.error||r.status));return}
  if(editing&&editing!==slugEl.value.trim().toLowerCase()){
  await fetch('api/channels/'+editing,{method:'DELETE',headers:H()})}
- editing=null;alert('حُفظت القناة: '+d.url);load()}
+ editing=null;done('حُفظت القناة: '+d.url);load()}
 function copyLink(slug){const base=location.href.replace(/admin.*$/,'');
  const link=base+slug+'/index.m3u8';
  navigator.clipboard.writeText(link).then(()=>alert('نُسخ الرابط: '+link),
  ()=>prompt('انسخ الرابط يدويًا:',link))}
-async function exportList(){const r=await fetch('api/channels',{headers:H()});
- if(!r.ok){msg.textContent='أدخل الرمز أولًا';return}
+async function exportList(){busy('جارٍ التصدير…');const r=await fetch('api/channels',{headers:H()});
+ if(!r.ok){done('أدخل الرمز أولًا');return}
  const d=await r.json();const clean=d.map(c=>({name:c.name,slug:c.slug,source:c.source}));
  const a=document.createElement('a');
  a.href=URL.createObjectURL(new Blob([JSON.stringify(clean,null,2)],{type:'application/json'}));
- a.download='channels-backup.json';a.click()}
-async function importList(){const f=impFile.files[0];
- if(!f){msg.textContent='اختر ملف القائمة أولًا';return}
+ a.download='channels-backup.json';a.click();done('نُزّلت نسخة القائمة')}
+async function importList(){busy('جارٍ استيراد القائمة…');const f=impFile.files[0];
+ if(!f){done('اختر ملف القائمة أولًا');return}
  const text=await f.text();let list;
- try{list=JSON.parse(text)}catch(e){msg.textContent='الملف ليس JSON صحيحًا';return}
+ try{list=JSON.parse(text)}catch(e){done('الملف ليس JSON صحيحًا');return}
  const lines=list.map(c=>c.name+' | '+c.slug+' | '+c.source).join('\\n');
  const r=await fetch('api/import',{method:'POST',headers:H(),
   body:JSON.stringify({text:lines})});const d=await r.json();
- msg.textContent='استُوردت '+d.added+' قناة، وتُرك '+d.skipped;load()}
-async function warm(slug){const r=await fetch('api/warm',{method:'POST',headers:H(),
+ done('استُوردت '+d.added+' قناة، وتُرك '+d.skipped);load()}
+async function warm(slug){busy('جارٍ التنفيذ…');const r=await fetch('api/warm',{method:'POST',headers:H(),
  body:JSON.stringify({slug})});const d=await r.json();
- msg.textContent=d.warm?'القناة دافئة الآن وتفتح فورًا':'أُلغي الإبقاء الدافئ';load()}
-async function imp(){const r=await fetch('api/import',{method:'POST',headers:H(),
+ done(d.warm?'القناة دافئة الآن وتفتح فورًا':'أُلغي الإبقاء الدافئ');load()}
+async function imp(){busy('جارٍ الاستيراد…');const r=await fetch('api/import',{method:'POST',headers:H(),
  body:JSON.stringify({text:bulk.value})});const d=await r.json();
- if(!r.ok){alert('فشل الاستيراد: '+(d.error||r.status));return}
- alert('استُوردت '+d.added+' قناة، وتُرك '+d.skipped);load()}
-async function del(s){if(confirm('حذف '+s+'؟')){await fetch('api/channels/'+s,
- {method:'DELETE',headers:H()});load()}}
+ if(!r.ok){done('فشل الاستيراد: '+(d.error||r.status));return}
+ done('استُوردت '+d.added+' قناة، وتُرك '+d.skipped);load()}
+async function del(s){if(confirm('حذف '+s+'؟')){busy('جارٍ الحذف…');await fetch('api/channels/'+s,
+ {method:'DELETE',headers:H()});done('حُذفت '+s);load()}}
 </script></html>"""
 
 class H(BaseHTTPRequestHandler):
