@@ -132,7 +132,7 @@ table{width:100%;border-collapse:collapse}td,th{padding:8px;border-bottom:1px so
 <table><thead><tr><th>الاسم</th><th>المسار</th><th>الحالة</th><th>يعمل الآن</th><th></th></tr></thead>
 <tbody id=rows></tbody></table>
 <h3>إضافة / تعديل</h3>
-<p><input id=nameEl placeholder="اسم القناة"> <input id=slugEl placeholder="slug">
+<p><input id=name placeholder="اسم القناة"> <input id=slugEl placeholder="slug">
 <input id=source placeholder="رابط المصدر TS/HLS/MPD" size=50>
 <button onclick=save()>حفظ</button></p>
 <h3>استيراد جماعي</h3>
@@ -149,10 +149,10 @@ async function load(){msg.textContent='جارٍ التحميل…';try{const r=a
  <td><button onclick=\"copyLink(\'${c.slug}\')\">نسخ رابط البث</button> <button onclick=\"edit('${c.slug}')\">تعديل</button> <button onclick="del('${c.slug}')">حذف</button></td></tr>`).join('')}catch(e){msg.textContent='تعذر الاتصال بالخادم: '+e}}
 let editing=null, cache=[];
 async function edit(slug){const c=cache.find(x=>x.slug===slug);if(!c)return;
- editing=slug;nameEl.value=c.name;slugEl.value=c.slug;source.value=c.source;
+ editing=slug;name.value=c.name;slugEl.value=c.slug;source.value=c.source;
  msg.textContent='تعديل: '+slug+' — غيّر ثم اضغط حفظ';window.scrollTo(0,document.body.scrollHeight)}
 async function save(){const r=await fetch('api/channels',{method:'POST',headers:H(),
- body:JSON.stringify({name:nameEl.value,slug:slugEl.value.trim().toLowerCase(),source:source.value.trim()})});
+ body:JSON.stringify({name:name.value,slug:slugEl.value.trim().toLowerCase(),source:source.value.trim()})});
  const d=await r.json();if(!r.ok){alert('لم يُحفظ: '+(d.error||r.status));return}
  if(editing&&editing!==slugEl.value.trim().toLowerCase()){
  await fetch('api/channels/'+editing,{method:'DELETE',headers:H()})}
@@ -215,12 +215,12 @@ class H(BaseHTTPRequestHandler):
                 return self.send_bytes(503, {"error": note})
             last_seen[slug] = time.time()
             fpath = os.path.join(OUT, slug, fname)
-            for _ in range(60):  # wait up to ~30s; playlist needs 3 segments
+            for _ in range(60):  # wait up to ~30s; playlist needs 2 segments
                 if os.path.exists(fpath) and os.path.getsize(fpath) > 0:
                     if fname.endswith(".ts"):
                         break
                     with open(fpath, "rb") as pf:
-                        if pf.read().count(b".ts") >= 3:
+                        if pf.read().count(b".ts") >= 2:
                             break
                 time.sleep(0.5)
             if not os.path.exists(fpath):
