@@ -67,10 +67,12 @@ def start(slug):
         cmd = [tool("ffmpeg"), "-nostdin", "-loglevel", "error",
                "-reconnect", "1", "-reconnect_streamed", "1",
                "-reconnect_delay_max", "5",
+               "-fflags", "+genpts+discardcorrupt",
                "-i", ch["source"],
-               "-c", "copy", "-f", "hls", "-hls_time", "4",
-               "-hls_list_size", "6",
-               "-hls_flags", "delete_segments+omit_endlist+independent_segments+temp_file",
+               "-c", "copy", "-avoid_negative_ts", "make_zero",
+               "-f", "hls", "-hls_time", "6",
+               "-hls_list_size", "10",
+               "-hls_flags", "delete_segments+omit_endlist+independent_segments+temp_file+program_date_time",
                "-hls_segment_filename", os.path.join(outdir, f"index{int(time.time())}_%d.ts"),
                os.path.join(outdir, "index.m3u8")]
         log = open(os.path.join(outdir, "ffmpeg.log"), "ab")
@@ -161,7 +163,7 @@ class H(BaseHTTPRequestHandler):
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -195,9 +197,13 @@ class H(BaseHTTPRequestHandler):
                 return self.send_bytes(503, {"error": note})
             last_seen[slug] = time.time()
             fpath = os.path.join(OUT, slug, fname)
-            for _ in range(40):  # wait up to ~20s for first segments
+            for _ in range(60):  # wait up to ~30s; playlist needs 3 segments
                 if os.path.exists(fpath) and os.path.getsize(fpath) > 0:
-                    break
+                    if fname.endswith(".ts"):
+                        break
+                    with open(fpath, "rb") as pf:
+                        if pf.read().count(b".ts") >= 3:
+                            break
                 time.sleep(0.5)
             if not os.path.exists(fpath):
                 return self.send_bytes(502, {"error": "source not producing segments"})
