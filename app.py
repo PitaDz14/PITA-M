@@ -132,7 +132,7 @@ table{width:100%;border-collapse:collapse}td,th{padding:8px;border-bottom:1px so
 <table><thead><tr><th>الاسم</th><th>المسار</th><th>الحالة</th><th>يعمل الآن</th><th></th></tr></thead>
 <tbody id=rows></tbody></table>
 <h3>إضافة / تعديل</h3>
-<p><input id=name placeholder="اسم القناة"> <input id=slug placeholder="slug">
+<p><input id=name placeholder="اسم القناة"> <input id=slugEl placeholder="slug">
 <input id=source placeholder="رابط المصدر TS/HLS/MPD" size=50>
 <button onclick=save()>حفظ</button></p>
 <h3>استيراد جماعي</h3>
@@ -142,15 +142,21 @@ table{width:100%;border-collapse:collapse}td,th{padding:8px;border-bottom:1px so
 <script>
 const H=()=>({'X-Admin-Token':tok.value,'Content-Type':'application/json'});
 async function load(){msg.textContent='جارٍ التحميل…';try{const r=await fetch('api/channels',{headers:H()});
- const d=await r.json();if(!r.ok){msg.textContent='الرمز غير صحيح أو مرفوض ('+r.status+')';return}msg.textContent='عدد القنوات: '+d.length;rows.innerHTML=d.map(c=>`<tr><td>${c.name}</td>
+ const d=await r.json();if(!r.ok){msg.textContent='الرمز غير صحيح أو مرفوض ('+r.status+')';return}msg.textContent='عدد القنوات: '+d.length;cache=d;rows.innerHTML=d.map(c=>`<tr><td>${c.name}</td>
  <td>/${c.slug}/index.m3u8</td>
  <td class=${c.health&&c.health.ok?'ok':'bad'}>${c.health?c.health.note:'لم يُفحص'}</td>
  <td>${c.running?'نعم':'لا'}</td>
- <td><button onclick=\"copyLink(\'${c.slug}\')\">نسخ رابط البث</button> <button onclick="del('${c.slug}')">حذف</button></td></tr>`).join('')}catch(e){msg.textContent='تعذر الاتصال بالخادم: '+e}}
+ <td><button onclick=\"copyLink(\'${c.slug}\')\">نسخ رابط البث</button> <button onclick=\"edit('${c.slug}')\">تعديل</button> <button onclick="del('${c.slug}')">حذف</button></td></tr>`).join('')}catch(e){msg.textContent='تعذر الاتصال بالخادم: '+e}}
+let editing=null, cache=[];
+async function edit(slug){const c=cache.find(x=>x.slug===slug);if(!c)return;
+ editing=slug;name.value=c.name;slugEl.value=c.slug;source.value=c.source;
+ msg.textContent='تعديل: '+slug+' — غيّر ثم اضغط حفظ';window.scrollTo(0,document.body.scrollHeight)}
 async function save(){const r=await fetch('api/channels',{method:'POST',headers:H(),
- body:JSON.stringify({name:name.value,slug:slug.value.trim().toLowerCase(),source:source.value.trim()})});
+ body:JSON.stringify({name:name.value,slug:slugEl.value.trim().toLowerCase(),source:source.value.trim()})});
  const d=await r.json();if(!r.ok){alert('لم يُحفظ: '+(d.error||r.status));return}
- alert('حُفظت القناة: '+d.url);load()}
+ if(editing&&editing!==slugEl.value.trim().toLowerCase()){
+ await fetch('api/channels/'+editing,{method:'DELETE',headers:H()})}
+ editing=null;alert('حُفظت القناة: '+d.url);load()}
 function copyLink(slug){const base=location.href.replace(/admin.*$/,'');
  const link=base+slug+'/index.m3u8';
  navigator.clipboard.writeText(link).then(()=>alert('نُسخ الرابط: '+link),
