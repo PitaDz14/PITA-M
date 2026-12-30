@@ -135,6 +135,10 @@ table{width:100%;border-collapse:collapse}td,th{padding:8px;border-bottom:1px so
 <p><input id=name placeholder="اسم القناة"> <input id=slugEl placeholder="slug">
 <input id=source placeholder="رابط المصدر TS/HLS/MPD" size=50>
 <button onclick=save()>حفظ</button></p>
+<h3>تصدير / استيراد القائمة</h3>
+<p><button onclick=exportList()>تصدير نسخة من القائمة</button>
+<input type=file id=impFile accept=.json>
+<button onclick=importList()>استيراد القائمة</button></p>
 <h3>استيراد جماعي</h3>
 <p>سطر لكل قناة بصيغة: الاسم | slug | رابط المصدر</p>
 <p><textarea id=bulk rows=8 cols=80 dir=ltr></textarea></p>
@@ -161,6 +165,20 @@ function copyLink(slug){const base=location.href.replace(/admin.*$/,'');
  const link=base+slug+'/index.m3u8';
  navigator.clipboard.writeText(link).then(()=>alert('نُسخ الرابط: '+link),
  ()=>prompt('انسخ الرابط يدويًا:',link))}
+async function exportList(){const r=await fetch('api/channels',{headers:H()});
+ if(!r.ok){msg.textContent='أدخل الرمز أولًا';return}
+ const d=await r.json();const clean=d.map(c=>({name:c.name,slug:c.slug,source:c.source}));
+ const a=document.createElement('a');
+ a.href=URL.createObjectURL(new Blob([JSON.stringify(clean,null,2)],{type:'application/json'}));
+ a.download='channels-backup.json';a.click()}
+async function importList(){const f=impFile.files[0];
+ if(!f){msg.textContent='اختر ملف القائمة أولًا';return}
+ const text=await f.text();let list;
+ try{list=JSON.parse(text)}catch(e){msg.textContent='الملف ليس JSON صحيحًا';return}
+ const lines=list.map(c=>c.name+' | '+c.slug+' | '+c.source).join('\\n');
+ const r=await fetch('api/import',{method:'POST',headers:H(),
+  body:JSON.stringify({text:lines})});const d=await r.json();
+ msg.textContent='استُوردت '+d.added+' قناة، وتُرك '+d.skipped;load()}
 async function imp(){const r=await fetch('api/import',{method:'POST',headers:H(),
  body:JSON.stringify({text:bulk.value})});const d=await r.json();
  if(!r.ok){alert('فشل الاستيراد: '+(d.error||r.status));return}
