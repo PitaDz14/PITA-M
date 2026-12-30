@@ -128,7 +128,7 @@ input,button{padding:8px;border-radius:8px;border:1px solid #334;background:#131
 table{width:100%;border-collapse:collapse}td,th{padding:8px;border-bottom:1px solid #223;text-align:right}
 .ok{color:#4ade80}.bad{color:#f87171}</style>
 <h2>إدارة قنوات البث</h2>
-<p>رمز الإدارة: <input id=tok type=password> <button onclick=load()>عرض</button></p>
+<p>رمز الإدارة: <input id=tok type=password> <button onclick=load()>عرض</button> <span id=msg></span></p>
 <table><thead><tr><th>الاسم</th><th>المسار</th><th>الحالة</th><th>يعمل الآن</th><th></th></tr></thead>
 <tbody id=rows></tbody></table>
 <h3>إضافة / تعديل</h3>
@@ -141,12 +141,12 @@ table{width:100%;border-collapse:collapse}td,th{padding:8px;border-bottom:1px so
 <p><button onclick=imp()>استيراد الكل</button></p>
 <script>
 const H=()=>({'X-Admin-Token':tok.value,'Content-Type':'application/json'});
-async function load(){rows.innerHTML='<tr><td colspan=5>جارٍ التحميل… قد يستغرق دقيقة إن كان الخادم نائمًا</td></tr>';try{const r=await fetch('api/channels',{headers:H()});
- const d=await r.json();if(!r.ok){alert('الرمز غير صحيح أو مرفوض');return}rows.innerHTML=d.map(c=>`<tr><td>${c.name}</td>
+async function load(){msg.textContent='جارٍ التحميل…';try{const r=await fetch('api/channels',{headers:H()});
+ const d=await r.json();if(!r.ok){msg.textContent='الرمز غير صحيح أو مرفوض ('+r.status+')';return}msg.textContent='عدد القنوات: '+d.length;rows.innerHTML=d.map(c=>`<tr><td>${c.name}</td>
  <td>/${c.slug}/index.m3u8</td>
  <td class=${c.health&&c.health.ok?'ok':'bad'}>${c.health?c.health.note:'لم يُفحص'}</td>
  <td>${c.running?'نعم':'لا'}</td>
- <td><button onclick=\"copyLink(\'${c.slug}\')\">نسخ رابط البث</button> <button onclick="del('${c.slug}')">حذف</button></td></tr>`).join('')}catch(e){alert('تعذر الاتصال بالخادم: '+e)}}
+ <td><button onclick=\"copyLink(\'${c.slug}\')\">نسخ رابط البث</button> <button onclick="del('${c.slug}')">حذف</button></td></tr>`).join('')}catch(e){msg.textContent='تعذر الاتصال بالخادم: '+e}}
 async function save(){const r=await fetch('api/channels',{method:'POST',headers:H(),
  body:JSON.stringify({name:name.value,slug:slug.value.trim().toLowerCase(),source:source.value.trim()})});
  const d=await r.json();if(!r.ok){alert('لم يُحفظ: '+(d.error||r.status));return}
