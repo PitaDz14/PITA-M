@@ -141,7 +141,7 @@ table{width:100%;border-collapse:collapse}td,th{padding:8px;border-bottom:1px so
 <p><button onclick=imp()>استيراد الكل</button></p>
 <script>
 const H=()=>({'X-Admin-Token':tok.value,'Content-Type':'application/json'});
-async function load(){try{const r=await fetch('api/channels',{headers:H()});
+async function load(){rows.innerHTML='<tr><td colspan=5>جارٍ التحميل… قد يستغرق دقيقة إن كان الخادم نائمًا</td></tr>';try{const r=await fetch('api/channels',{headers:H()});
  const d=await r.json();if(!r.ok){alert('الرمز غير صحيح أو مرفوض');return}rows.innerHTML=d.map(c=>`<tr><td>${c.name}</td>
  <td>/${c.slug}/index.m3u8</td>
  <td class=${c.health&&c.health.ok?'ok':'bad'}>${c.health?c.health.note:'لم يُفحص'}</td>
