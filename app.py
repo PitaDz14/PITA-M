@@ -25,22 +25,35 @@ def tool(name):
     return name
 
 lock = threading.Lock()
+reg_lock = threading.RLock()  # طلب إداري واحد في كل مرة: قراءة السجل وتعديله وحفظه
 procs = {}      # slug -> subprocess.Popen
 last_seen = {}  # slug -> timestamp of last playlist/segment request
 health = {}     # slug -> {"ok": bool, "at": ts, "note": str}
 
 def load():
-    try:
-        with open(REG, encoding="utf-8") as f:
-            data = json.load(f)
-        return data if isinstance(data, list) else []
-    except Exception:
-        return []
+    for path in (REG, REG + ".bak"):
+        try:
+            with open(path, encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, list):
+                return data
+        except Exception:
+            continue
+    return []
 
 def save(channels):
-    tmp = REG + ".tmp"
+    # ملف مؤقت فريد لكل خيط: الاسم المشترك كان يخلط كتابتين متزامنتين
+    # فيفسد channels.json، فتقرأ load قائمة فارغة وتختفي قنوات.
+    tmp = f"{REG}.{os.getpid()}.{threading.get_ident()}.tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(channels, f, ensure_ascii=False, indent=2)
+        f.flush(); os.fsync(f.fileno())
+    if os.path.exists(REG):
+        try:
+            with open(REG, "rb") as a, open(REG + ".bak", "wb") as b:
+                b.write(a.read())
+        except Exception:
+            pass
     os.replace(tmp, REG)
 
 def find(slug):
@@ -176,7 +189,7 @@ function copyLink(slug){const base=location.href.replace(/admin.*$/,'');
  ()=>prompt('انسخ الرابط يدويًا:',link))}
 async function exportList(){busy('جارٍ التصدير…');const r=await fetch('api/channels',{headers:H()});
  if(!r.ok){done('أدخل الرمز أولًا');return}
- const d=await r.json();const clean=d.map(c=>({name:c.name,slug:c.slug,source:c.source}));
+ const d=await r.json();const clean=d.map(c=>({name:c.name,slug:c.slug,source:c.source,warm:!!c.warm}));
  const a=document.createElement('a');
  a.href=URL.createObjectURL(new Blob([JSON.stringify(clean,null,2)],{type:'application/json'}));
  a.download='channels-backup.json';a.click();done('نُزّلت نسخة القائمة')}
@@ -184,9 +197,8 @@ async function importList(){busy('جارٍ استيراد القائمة…');co
  if(!f){done('اختر ملف القائمة أولًا');return}
  const text=await f.text();let list;
  try{list=JSON.parse(text)}catch(e){done('الملف ليس JSON صحيحًا');return}
- const lines=list.map(c=>c.name+' | '+c.slug+' | '+c.source).join('\\n');
  const r=await fetch('api/import',{method:'POST',headers:H(),
-  body:JSON.stringify({text:lines})});const d=await r.json();
+  body:JSON.stringify({list})});const d=await r.json();
  done('استُوردت '+d.added+' قناة، وتُرك '+d.skipped);load()}
 async function warm(slug){busy('جارٍ التنفيذ…');const r=await fetch('api/warm',{method:'POST',headers:H(),
  body:JSON.stringify({slug})});const d=await r.json();
@@ -263,6 +275,10 @@ class H(BaseHTTPRequestHandler):
         return self.send_bytes(404, {"error": "not found"})
 
     def do_POST(self):
+        with reg_lock:
+            self._do_POST()
+
+    def _do_POST(self):
         if urlparse(self.path).path == "/api/warm":
             if not self.admin_ok():
                 return self.send_bytes(401, {"error": "admin token required"})
@@ -286,20 +302,38 @@ class H(BaseHTTPRequestHandler):
                 return self.send_bytes(401, {"error": "admin token required"})
             n = int(self.headers.get("Content-Length", 0))
             try:
-                text = json.loads(self.rfile.read(n)).get("text", "")
+                body = json.loads(self.rfile.read(n))
             except Exception:
                 return self.send_bytes(400, {"error": "bad json"})
             chans = load(); added = skipped = 0
-            for line in text.splitlines():
-                parts = [p.strip() for p in line.split("|")]
-                if len(parts) != 3 or not re.fullmatch(r"[a-z0-9_-]+", parts[1].lower()) \
-                        or not parts[2].startswith(("http://", "https://")):
+            items = []
+            if isinstance(body.get("list"), list):
+                for c in body["list"]:
+                    if isinstance(c, dict):
+                        items.append((str(c.get("name") or ""), str(c.get("slug") or ""),
+                                      str(c.get("source") or ""), bool(c.get("warm"))))
+            else:
+                for line in str(body.get("text", "")).splitlines():
+                    parts = [p.strip() for p in line.split("|")]
+                    if len(parts) != 3:
+                        skipped += 1; continue
+                    items.append((parts[0], parts[1], parts[2], None))
+            for name, raw_slug, source, warm in items:
+                slug = raw_slug.strip().lower()
+                if not re.fullmatch(r"[a-z0-9_-]+", slug) \
+                        or not source.startswith(("http://", "https://")):
                     skipped += 1; continue
-                slug = parts[1].lower()
+                old = next((c for c in chans if c["slug"] == slug), None)
+                if warm is None:  # bulk text has no warm flag: keep the existing one
+                    warm = bool(old and old.get("warm"))
                 chans = [c for c in chans if c["slug"] != slug]
-                chans.append({"name": parts[0], "slug": slug, "source": parts[2]})
+                chans.append({"name": name or slug, "slug": slug,
+                              "source": source, "warm": warm})
                 added += 1
             save(chans)
+            for c in chans:  # restored warm channels start at once, not on first view
+                if c.get("warm"):
+                    start(c["slug"])
             return self.send_bytes(200, {"added": added, "skipped": skipped})
         if urlparse(self.path).path != "/api/channels":
             return self.send_bytes(404, {"error": "not found"})
@@ -312,14 +346,22 @@ class H(BaseHTTPRequestHandler):
         slug = (body.get("slug") or "").strip().lower()
         if not SLUG_RE.match(slug) or not body.get("source"):
             return self.send_bytes(400, {"error": "slug (a-z0-9_-) and source required"})
+        old = find(slug)
         channels = [c for c in load() if c.get("slug") != slug]
         channels.append({"name": body.get("name") or slug, "slug": slug,
-                         "source": body["source"].strip()})
+                         "source": body["source"].strip(),
+                         "warm": bool(old and old.get("warm"))})
         save(channels)
         stop(slug)  # restart with new source on next request
+        if old and old.get("warm"):
+            start(slug)
         return self.send_bytes(200, {"saved": slug, "url": f"/{slug}/index.m3u8"})
 
     def do_DELETE(self):
+        with reg_lock:
+            self._do_DELETE()
+
+    def _do_DELETE(self):
         m = re.match(r"^/api/channels/([a-z0-9_-]+)$", urlparse(self.path).path)
         if not m:
             return self.send_bytes(404, {"error": "not found"})
