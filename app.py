@@ -169,7 +169,7 @@ ADMIN_HTML = """<!doctype html><html lang=ar dir=rtl><meta charset=utf-8>
 input,button{padding:8px;border-radius:8px;border:1px solid #334;background:#131c2e;color:#fff}
 table{width:100%;border-collapse:collapse}td,th{padding:8px;border-bottom:1px solid #223;text-align:right}
 .ok{color:#4ade80}.bad{color:#f87171}</style>
-<h2>إدارة قنوات البث</h2><p>نسخة اللوحة: 2026-12-31 (6)</p>
+<h2>إدارة قنوات البث</h2><p>نسخة اللوحة: 2026-12-31 (7)</p>
 <p>رمز الإدارة: <input id=tok type=password> <button onclick=load()>عرض</button> <span id=msg></span></p>
 <table><thead><tr><th>الاسم</th><th>المسار</th><th>الحالة</th><th>يعمل الآن</th><th></th></tr></thead>
 <tbody id=rows></tbody></table>
@@ -438,11 +438,11 @@ class H(BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     os.makedirs(OUT, exist_ok=True)
-try:
-    import base64 as _b64
-    open(os.path.join(BASE, "slate.png"), "wb").write(_b64.b64decode(SLATE_B64))
-except Exception:
-    pass
+    try:
+        import base64 as _b64
+        open(os.path.join(BASE, "slate.png"), "wb").write(_b64.b64decode(SLATE_B64))
+    except Exception:
+        pass
     if not os.path.exists(REG):
         save([])
     threading.Thread(target=reaper, daemon=True).start()
