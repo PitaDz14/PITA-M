@@ -137,6 +137,13 @@ def check_source(ch):
 def health_loop():
     while True:
         for ch in load():
+            p = procs.get(ch["slug"])
+            if p and p.poll() is None:
+                # تعمل الآن فهي سليمة؛ فحصها يفتح اتصالًا ثانيًا بالمصدر
+                # وبعض المصادر تحسب الاتصالات المتزامنة على الحساب.
+                health[ch["slug"]] = {"ok": True, "at": int(time.time()),
+                                      "note": "يعمل الآن"}
+                continue
             ok, note = check_source(ch)
             health[ch["slug"]] = {"ok": ok, "at": int(time.time()), "note": note}
         time.sleep(900)
@@ -147,7 +154,7 @@ ADMIN_HTML = """<!doctype html><html lang=ar dir=rtl><meta charset=utf-8>
 input,button{padding:8px;border-radius:8px;border:1px solid #334;background:#131c2e;color:#fff}
 table{width:100%;border-collapse:collapse}td,th{padding:8px;border-bottom:1px solid #223;text-align:right}
 .ok{color:#4ade80}.bad{color:#f87171}</style>
-<h2>إدارة قنوات البث</h2><p>نسخة اللوحة: 2026-12-31</p>
+<h2>إدارة قنوات البث</h2><p>نسخة اللوحة: 2026-12-31 (3)</p>
 <p>رمز الإدارة: <input id=tok type=password> <button onclick=load()>عرض</button> <span id=msg></span></p>
 <table><thead><tr><th>الاسم</th><th>المسار</th><th>الحالة</th><th>يعمل الآن</th><th></th></tr></thead>
 <tbody id=rows></tbody></table>
@@ -178,10 +185,8 @@ async function edit(slug){const c=cache.find(x=>x.slug===slug);if(!c)return;
  editing=slug;name.value=c.name;slugEl.value=c.slug;source.value=c.source;
  msg.textContent='تعديل: '+slug+' — غيّر ثم اضغط حفظ';window.scrollTo(0,document.body.scrollHeight)}
 async function save(){busy('جارٍ الحفظ…');const r=await fetch('api/channels',{method:'POST',headers:H(),
- body:JSON.stringify({name:name.value,slug:slugEl.value.trim().toLowerCase(),source:source.value.trim()})});
+ body:JSON.stringify({name:name.value,slug:slugEl.value.trim().toLowerCase(),source:source.value.trim(),editing})});
  const d=await r.json();if(!r.ok){done('لم يُحفظ: '+(d.error||r.status));return}
- if(editing&&editing!==slugEl.value.trim().toLowerCase()){
- await fetch('api/channels/'+editing,{method:'DELETE',headers:H()})}
  editing=null;done('حُفظت القناة: '+d.url);load()}
 function copyLink(slug){const base=location.href.replace(/admin.*$/,'');
  const link=base+slug+'/index.m3u8';
@@ -305,13 +310,15 @@ class H(BaseHTTPRequestHandler):
                 body = json.loads(self.rfile.read(n))
             except Exception:
                 return self.send_bytes(400, {"error": "bad json"})
-            chans = load(); added = skipped = 0
+            chans = load(); added = skipped = 0; changed = []
             items = []
             if isinstance(body.get("list"), list):
                 for c in body["list"]:
                     if isinstance(c, dict):
+                        # نسخة قديمة بلا علامة «دافئة» أصلًا: لا نمسح الحالية
                         items.append((str(c.get("name") or ""), str(c.get("slug") or ""),
-                                      str(c.get("source") or ""), bool(c.get("warm"))))
+                                      str(c.get("source") or ""),
+                                      bool(c["warm"]) if "warm" in c else None))
             else:
                 for line in str(body.get("text", "")).splitlines():
                     parts = [p.strip() for p in line.split("|")]
@@ -324,13 +331,20 @@ class H(BaseHTTPRequestHandler):
                         or not source.startswith(("http://", "https://")):
                     skipped += 1; continue
                 old = next((c for c in chans if c["slug"] == slug), None)
-                if warm is None:  # bulk text has no warm flag: keep the existing one
+                if warm is None:  # no warm flag in the import: keep the existing one
                     warm = bool(old and old.get("warm"))
-                chans = [c for c in chans if c["slug"] != slug]
-                chans.append({"name": name or slug, "slug": slug,
-                              "source": source, "warm": warm})
+                entry = {"name": name or slug, "slug": slug,
+                         "source": source, "warm": warm}
+                if old:  # الاستيراد يبقي القناة في مكانها، لا ينقلها لآخر القائمة
+                    if old.get("source") != source:
+                        changed.append(slug)  # مصدر جديد: العملية القديمة تبقى على القديم ما لم تُعاد
+                    chans[chans.index(old)] = entry
+                else:
+                    chans.append(entry)
                 added += 1
             save(chans)
+            for slug in changed:
+                stop(slug)
             for c in chans:  # restored warm channels start at once, not on first view
                 if c.get("warm"):
                     start(c["slug"])
@@ -346,14 +360,30 @@ class H(BaseHTTPRequestHandler):
         slug = (body.get("slug") or "").strip().lower()
         if not SLUG_RE.match(slug) or not body.get("source"):
             return self.send_bytes(400, {"error": "slug (a-z0-9_-) and source required"})
-        old = find(slug)
-        channels = [c for c in load() if c.get("slug") != slug]
-        channels.append({"name": body.get("name") or slug, "slug": slug,
-                         "source": body["source"].strip(),
-                         "warm": bool(old and old.get("warm"))})
+        # التعديل يبقي القناة في مكانها وعلامة «دافئة» عليها، حتى إن تغيّر مسارها
+        editing = str(body.get("editing") or "").strip().lower()
+        channels = load()
+        idx = next((i for i, c in enumerate(channels)
+                    if editing and c.get("slug") == editing), None)
+        if idx is None:
+            idx = next((i for i, c in enumerate(channels)
+                        if c.get("slug") == slug), None)
+        old = channels[idx] if idx is not None else None
+        entry = {"name": body.get("name") or slug, "slug": slug,
+                 "source": body["source"].strip(),
+                 "warm": bool(old and old.get("warm"))}
+        if idx is None:
+            channels.append(entry)
+        else:
+            channels[idx] = entry
+            # مسار قديم مختلف صار مكررًا إن وُجدت قناة أخرى بالمسار الجديد
+            channels = [c for i, c in enumerate(channels)
+                        if i == idx or c.get("slug") != slug]
         save(channels)
+        if old and old.get("slug") != slug:
+            stop(old["slug"])
         stop(slug)  # restart with new source on next request
-        if old and old.get("warm"):
+        if entry["warm"]:
             start(slug)
         return self.send_bytes(200, {"saved": slug, "url": f"/{slug}/index.m3u8"})
 
