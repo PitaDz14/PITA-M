@@ -95,11 +95,11 @@ def start(slug):
         cmd = [tool("ffmpeg"), "-nostdin", "-loglevel", "error",
                "-reconnect", "1", "-reconnect_streamed", "1",
                "-reconnect_delay_max", "5", "-reconnect_on_network_error", "1", "-reconnect_on_http_error", "4xx,5xx", "-rw_timeout", "15000000",
-               "-fflags", "+genpts+discardcorrupt",
+               "-fflags", "+genpts+discardcorrupt+nobuffer", "-flags", "low_delay",
                "-i", ch["source"],
-               "-c", "copy", "-avoid_negative_ts", "make_zero",
-               "-f", "hls", "-hls_time", "6",
-               "-hls_list_size", "10",
+               "-c", "copy", "-avoid_negative_ts", "make_zero", "-muxdelay", "0", "-muxpreload", "0",
+               "-f", "hls", "-hls_time", "4",
+               "-hls_list_size", "15",
                "-hls_flags", "delete_segments+omit_endlist+independent_segments+temp_file+program_date_time",
                "-hls_segment_filename", os.path.join(outdir, f"index{int(time.time())}_%d.ts"),
                os.path.join(outdir, "index.m3u8")]
@@ -182,7 +182,7 @@ ADMIN_HTML = """<!doctype html><html lang=ar dir=rtl><meta charset=utf-8>
 input,button{padding:8px;border-radius:8px;border:1px solid #334;background:#131c2e;color:#fff}
 table{width:100%;border-collapse:collapse}td,th{padding:8px;border-bottom:1px solid #223;text-align:right}
 .ok{color:#4ade80}.bad{color:#f87171}</style>
-<h2>إدارة قنوات البث</h2><p>نسخة اللوحة: 2026-12-31 (10)</p>
+<h2>إدارة قنوات البث</h2><p>نسخة اللوحة: 2027-01-01 (1)</p>
 <p>رمز الإدارة: <input id=tok type=password> <button onclick=load()>عرض</button> <span id=msg></span></p>
 <table><thead><tr><th>الاسم</th><th>المسار</th><th>الحالة</th><th>يعمل الآن</th><th></th></tr></thead>
 <tbody id=rows></tbody></table>
