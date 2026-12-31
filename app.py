@@ -121,12 +121,21 @@ def stop(slug):
 
 def reaper():
     while True:
-        time.sleep(20)
+        time.sleep(5)
         now = time.time()
         for slug in list(procs):
             p = procs.get(slug)
             if p and p.poll() is not None:
                 procs.pop(slug, None)
+            elif p and now - last_seen.get(slug, now) <= IDLE_STOP:
+                # watchdog: frozen stream (no new segment for 12s) -> restart
+                pl = os.path.join(OUT, slug, "index.m3u8")
+                try:
+                    age = now - os.path.getmtime(pl)
+                except Exception:
+                    age = 0
+                if age > 12:
+                    stop(slug); start(slug)
             elif now - last_seen.get(slug, now) > IDLE_STOP:
                 ch = find(slug)
                 if not (ch and ch.get("warm")):
@@ -173,7 +182,7 @@ ADMIN_HTML = """<!doctype html><html lang=ar dir=rtl><meta charset=utf-8>
 input,button{padding:8px;border-radius:8px;border:1px solid #334;background:#131c2e;color:#fff}
 table{width:100%;border-collapse:collapse}td,th{padding:8px;border-bottom:1px solid #223;text-align:right}
 .ok{color:#4ade80}.bad{color:#f87171}</style>
-<h2>إدارة قنوات البث</h2><p>نسخة اللوحة: 2026-12-31 (8)</p>
+<h2>إدارة قنوات البث</h2><p>نسخة اللوحة: 2026-12-31 (10)</p>
 <p>رمز الإدارة: <input id=tok type=password> <button onclick=load()>عرض</button> <span id=msg></span></p>
 <table><thead><tr><th>الاسم</th><th>المسار</th><th>الحالة</th><th>يعمل الآن</th><th></th></tr></thead>
 <tbody id=rows></tbody></table>
