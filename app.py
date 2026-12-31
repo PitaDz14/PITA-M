@@ -28,7 +28,8 @@ def tool(name):
 lock = threading.Lock()
 reg_lock = threading.RLock()  # طلب إداري واحد في كل مرة: قراءة السجل وتعديله وحفظه
 procs = {}      # slug -> subprocess.Popen
-last_seen = {}  # slug -> timestamp of last playlist/segment request
+last_seen = {}
+started_at = {}  # slug -> timestamp of last playlist/segment request
 health = {}     # slug -> {"ok": bool, "at": ts, "note": str}
 
 def load():
@@ -89,7 +90,7 @@ def start(slug):
                    "-hls_segment_filename", os.path.join(outdir, f"index{int(time.time())}_%d.ts"),
                    os.path.join(outdir, "index.m3u8")]
             log = open(os.path.join(outdir, "ffmpeg.log"), "ab")
-            procs[slug] = subprocess.Popen(cmd, stdout=log, stderr=log)
+            procs[slug] = subprocess.Popen(cmd, stdout=log, stderr=log); started_at[slug] = time.time()
             last_seen[slug] = time.time()
             return True, "standby"
         cmd = [tool("ffmpeg"), "-nostdin", "-loglevel", "error",
@@ -104,7 +105,7 @@ def start(slug):
                "-hls_segment_filename", os.path.join(outdir, f"index{int(time.time())}_%d.ts"),
                os.path.join(outdir, "index.m3u8")]
         log = open(os.path.join(outdir, "ffmpeg.log"), "ab")
-        procs[slug] = subprocess.Popen(cmd, stdout=log, stderr=log)
+        procs[slug] = subprocess.Popen(cmd, stdout=log, stderr=log); started_at[slug] = time.time()
         last_seen[slug] = time.time()
         return True, "started"
 
@@ -134,7 +135,7 @@ def reaper():
                     age = now - os.path.getmtime(pl)
                 except Exception:
                     age = 0
-                if age > 12:
+                if age > 12 and now - started_at.get(slug, 0) > 45:
                     stop(slug); start(slug)
             elif now - last_seen.get(slug, now) > IDLE_STOP:
                 ch = find(slug)
@@ -182,7 +183,7 @@ ADMIN_HTML = """<!doctype html><html lang=ar dir=rtl><meta charset=utf-8>
 input,button{padding:8px;border-radius:8px;border:1px solid #334;background:#131c2e;color:#fff}
 table{width:100%;border-collapse:collapse}td,th{padding:8px;border-bottom:1px solid #223;text-align:right}
 .ok{color:#4ade80}.bad{color:#f87171}</style>
-<h2>إدارة قنوات البث</h2><p>نسخة اللوحة: 2027-01-01 (2)</p>
+<h2>إدارة قنوات البث</h2><p>نسخة اللوحة: 2027-01-01 (3)</p>
 <p>رمز الإدارة: <input id=tok type=password> <button onclick=load()>عرض</button> <span id=msg></span></p>
 <table><thead><tr><th>الاسم</th><th>المسار</th><th>الحالة</th><th>يعمل الآن</th><th></th></tr></thead>
 <tbody id=rows></tbody></table>
