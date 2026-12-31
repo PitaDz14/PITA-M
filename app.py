@@ -73,7 +73,7 @@ def start(slug):
         if running >= MAX_CONCURRENT:
             return False, f"max concurrent ({MAX_CONCURRENT}) reached"
         ch = find(slug)
-        if not ch or not ch.get("source"):
+        if not ch or (not ch.get("source") and not ch.get("standby")):
             return False, "channel not found"
         outdir = os.path.join(OUT, slug)
         shutil.rmtree(outdir, ignore_errors=True)
@@ -159,6 +159,10 @@ def health_loop():
                 health[ch["slug"]] = {"ok": True, "at": int(time.time()),
                                       "note": "يعمل الآن"}
                 continue
+            if ch.get("standby"):
+                health[ch["slug"]] = {"ok": True, "at": int(time.time()),
+                                      "note": "فيديو التنبيه"}
+                continue
             ok, note = check_source(ch)
             health[ch["slug"]] = {"ok": ok, "at": int(time.time()), "note": note}
         time.sleep(900)
@@ -169,7 +173,7 @@ ADMIN_HTML = """<!doctype html><html lang=ar dir=rtl><meta charset=utf-8>
 input,button{padding:8px;border-radius:8px;border:1px solid #334;background:#131c2e;color:#fff}
 table{width:100%;border-collapse:collapse}td,th{padding:8px;border-bottom:1px solid #223;text-align:right}
 .ok{color:#4ade80}.bad{color:#f87171}</style>
-<h2>إدارة قنوات البث</h2><p>نسخة اللوحة: 2026-12-31 (7)</p>
+<h2>إدارة قنوات البث</h2><p>نسخة اللوحة: 2026-12-31 (8)</p>
 <p>رمز الإدارة: <input id=tok type=password> <button onclick=load()>عرض</button> <span id=msg></span></p>
 <table><thead><tr><th>الاسم</th><th>المسار</th><th>الحالة</th><th>يعمل الآن</th><th></th></tr></thead>
 <tbody id=rows></tbody></table>
@@ -209,7 +213,7 @@ function copyLink(slug){const base=location.href.replace(/admin.*$/,'');
  ()=>prompt('انسخ الرابط يدويًا:',link))}
 async function exportList(){busy('جارٍ التصدير…');const r=await fetch('api/channels',{headers:H()});
  if(!r.ok){done('أدخل الرمز أولًا');return}
- const d=await r.json();const clean=d.map(c=>({name:c.name,slug:c.slug,source:c.source,warm:!!c.warm}));
+ const d=await r.json();const clean=d.map(c=>({name:c.name,slug:c.slug,source:c.source,warm:!!c.warm,standby:!!c.standby}));
  const a=document.createElement('a');
  a.href=URL.createObjectURL(new Blob([JSON.stringify(clean,null,2)],{type:'application/json'}));
  a.download='channels-backup.json';a.click();done('نُزّلت نسخة القائمة')}
@@ -352,25 +356,29 @@ class H(BaseHTTPRequestHandler):
                         # نسخة قديمة بلا علامة «دافئة» أصلًا: لا نمسح الحالية
                         items.append((str(c.get("name") or ""), str(c.get("slug") or ""),
                                       str(c.get("source") or ""),
-                                      bool(c["warm"]) if "warm" in c else None))
+                                      bool(c["warm"]) if "warm" in c else None,
+                                      bool(c["standby"]) if "standby" in c else None))
             else:
                 for line in str(body.get("text", "")).splitlines():
                     parts = [p.strip() for p in line.split("|")]
                     if len(parts) != 3:
                         skipped += 1; continue
-                    items.append((parts[0], parts[1], parts[2], None))
-            for name, raw_slug, source, warm in items:
+                    items.append((parts[0], parts[1], parts[2], None, None))
+            for name, raw_slug, source, warm, standby in items:
                 slug = raw_slug.strip().lower()
                 if not re.fullmatch(r"[a-z0-9_-]+", slug) \
-                        or not source.startswith(("http://", "https://")):
+                        or not (source.startswith(("http://", "https://"))
+                                or (not source and standby)):
                     skipped += 1; continue
                 old = next((c for c in chans if c["slug"] == slug), None)
                 if warm is None:  # no warm flag in the import: keep the existing one
                     warm = bool(old and old.get("warm"))
+                if standby is None:  # same for the standby flag
+                    standby = bool(old and old.get("standby"))
                 entry = {"name": name or slug, "slug": slug,
-                         "source": source, "warm": warm}
+                         "source": source, "warm": warm, "standby": standby}
                 if old:  # الاستيراد يبقي القناة في مكانها، لا ينقلها لآخر القائمة
-                    if old.get("source") != source:
+                    if old.get("source") != source or bool(old.get("standby")) != standby:
                         changed.append(slug)  # مصدر جديد: العملية القديمة تبقى على القديم ما لم تُعاد
                     chans[chans.index(old)] = entry
                 else:
@@ -392,8 +400,8 @@ class H(BaseHTTPRequestHandler):
         except Exception:
             return self.send_bytes(400, {"error": "bad json"})
         slug = (body.get("slug") or "").strip().lower()
-        if not SLUG_RE.match(slug) or not body.get("source"):
-            return self.send_bytes(400, {"error": "slug (a-z0-9_-) and source required"})
+        if not SLUG_RE.match(slug):
+            return self.send_bytes(400, {"error": "slug (a-z0-9_-) required"})
         # التعديل يبقي القناة في مكانها وعلامة «دافئة» عليها، حتى إن تغيّر مسارها
         editing = str(body.get("editing") or "").strip().lower()
         channels = load()
@@ -404,8 +412,9 @@ class H(BaseHTTPRequestHandler):
                         if c.get("slug") == slug), None)
         old = channels[idx] if idx is not None else None
         entry = {"name": body.get("name") or slug, "slug": slug,
-                 "source": body["source"].strip(),
-                 "warm": bool(old and old.get("warm"))}
+                 "source": (body.get("source") or "").strip(),
+                 "warm": bool(old and old.get("warm")),
+                 "standby": bool(old and old.get("standby"))}
         if idx is None:
             channels.append(entry)
         else:
