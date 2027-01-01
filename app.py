@@ -3,7 +3,7 @@
 Stdlib only + ffmpeg. Channels registry in channels.json (private).
 Public: /<slug>/index.m3u8  Admin: /admin (token via ADMIN_TOKEN env).
 """
-import json, os, re, shutil, subprocess, threading, time
+import itertools, json, os, re, shutil, subprocess, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
@@ -25,12 +25,15 @@ def tool(name):
             return cand
     return name
 
-lock = threading.Lock()
+lock = threading.RLock()
 reg_lock = threading.RLock()  # طلب إداري واحد في كل مرة: قراءة السجل وتعديله وحفظه
 procs = {}      # slug -> subprocess.Popen
 last_seen = {}
-started_at = {}  # slug -> timestamp of last playlist/segment request
+started_at = {}  # slug -> وقت بدء جلسة التحويل الحالية
 health = {}     # slug -> {"ok": bool, "at": ts, "note": str}
+diag = {}       # slug -> تشخيص: إعادة تشغيل وسببها وآخر خطأ
+streams = {}    # slug -> قائمة افتراضية مستمرة عبر إعادة التشغيل
+_session_counter = itertools.count(1)
 
 def load():
     for path in (REG, REG + ".bak"):
@@ -64,52 +67,250 @@ def find(slug):
             return c
     return None
 
-def start(slug):
+def diag_for(slug):
+    return diag.setdefault(slug, {"starts": 0, "restarts": 0, "last_reason": "",
+                                  "last_restart_at": 0, "last_error": "",
+                                  "state": "متوقف"})
+
+def sanitize(text, slug=""):
+    """آخر خطأ للوحة: بلا رابط مصدر ولا رمز إدارة أبدًا."""
+    text = str(text or "")
+    ch = find(slug) if slug else None
+    if ch and ch.get("source"):
+        text = text.replace(ch["source"], "[رابط مصدر محذوف]")
+    if ADMIN_TOKEN:
+        text = text.replace(ADMIN_TOKEN, "[رمز محذوف]")
+    text = re.sub(r"https?://\S+", "[رابط محذوف]", text)
+    return text.strip()[:220]
+
+def last_ffmpeg_error(slug):
+    try:
+        with open(os.path.join(OUT, slug, "ffmpeg.log"), "rb") as f:
+            f.seek(0, os.SEEK_END)
+            f.seek(max(0, f.tell() - 8192))
+            lines = f.read().decode("utf-8", "replace").splitlines()
+        for line in reversed(lines):
+            if line.strip():
+                return sanitize(line, slug)
+    except Exception:
+        pass
+    return ""
+
+def stream_state(slug):
+    return streams.setdefault(slug, {"segments": [], "seen": {},
+                                     "dropped": 0, "pending_disc": False,
+                                     "session": ""})
+
+def refresh_playlist(slug):
+    """اقرأ قائمة ffmpeg الحالية وألحق مقاطعها الجديدة بقائمتنا المستمرة.
+
+    قائمة ffmpeg تبدأ من الصفر عند كل إعادة تشغيل؛ قائمتنا لا ترجع،
+    وأول مقطع من جلسة جديدة يحمل علامة انقطاع حتى يكمل المشغّل وحده.
+    """
+    path = os.path.join(OUT, slug, "index.m3u8")
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            lines = f.read().splitlines()
+    except Exception:
+        return
+    entries, dur, pdt, disc = [], None, None, False
+    for line in lines:
+        line = line.strip()
+        if line.startswith("#EXTINF:"):
+            try:
+                dur = float(line[8:].split(",")[0])
+            except Exception:
+                dur = None
+        elif line.startswith("#EXT-X-PROGRAM-DATE-TIME:"):
+            pdt = line.split(":", 1)[1].strip()
+        elif line.startswith("#EXT-X-DISCONTINUITY"):
+            disc = True
+        elif line and not line.startswith("#"):
+            entries.append((os.path.basename(line), dur or 4.0, pdt, disc))
+            dur, pdt, disc = None, None, False
+    with lock:
+        st = stream_state(slug)
+        for name, d, p, dc in entries:
+            if name in st["seen"]:
+                continue
+            if not os.path.exists(os.path.join(OUT, slug, name)):
+                continue  # لم يكتمل بعد؛ سيظهر في قراءة تالية
+            # علامة الانقطاع لأول مقطع من الجلسة الجديدة فقط، لا لآخر
+            # مقطع قديم يصل متأخرًا من قائمة ffmpeg السابقة
+            new_session = bool(st["pending_disc"] and st["segments"]
+                               and st["session"]
+                               and name.startswith(f"s{st['session']}_"))
+            st["segments"].append({
+                "name": name, "dur": d, "pdt": p,
+                "disc": bool(dc or new_session)})
+            st["seen"][name] = 1
+            if new_session:
+                st["pending_disc"] = False
+        excess = len(st["segments"]) - 30  # نحتفظ بآخر دقيقتين تقريبًا
+        if excess > 0:
+            del st["segments"][:excess]
+            st["dropped"] += excess
+        while len(st["seen"]) > 300:
+            st["seen"].pop(next(iter(st["seen"])))
+
+def served_playlist(slug):
+    refresh_playlist(slug)
+    with lock:
+        st = stream_state(slug)
+        segs = st["segments"][-15:]
+        seq = st["dropped"] + (len(st["segments"]) - len(segs))
+        target = max([4] + [int(s["dur"]) + 1 for s in segs])
+        out = ["#EXTM3U", "#EXT-X-VERSION:3",
+               f"#EXT-X-TARGETDURATION:{target}",
+               f"#EXT-X-MEDIA-SEQUENCE:{seq}",
+               "#EXT-X-INDEPENDENT-SEGMENTS"]
+        for s in segs:
+            if s["disc"]:
+                out.append("#EXT-X-DISCONTINUITY")
+            if s["pdt"]:
+                out.append(f"#EXT-X-PROGRAM-DATE-TIME:{s['pdt']}")
+            out.append(f"#EXTINF:{s['dur']:.3f},")
+            out.append(s["name"])
+        return "\n".join(out) + "\n", len(segs)
+
+def cleanup_segments(slug):
+    """نظّف القديم جدًا فقط؛ لا يُمسّ ما في القائمة المعروضة الآن."""
+    try:
+        refresh_playlist(slug)
+        with lock:
+            st = stream_state(slug)
+            served = {s["name"] for s in st["segments"][-15:]}
+            virtual = {s["name"] for s in st["segments"]}
+        outdir = os.path.join(OUT, slug)
+        now = time.time()
+        files = []
+        for name in os.listdir(outdir):
+            path = os.path.join(outdir, name)
+            try:
+                mtime = os.path.getmtime(path)
+            except Exception:
+                continue
+            if name.endswith(".tmp") and now - mtime > 60:
+                try:
+                    os.remove(path)
+                except Exception:
+                    pass
+            elif name.endswith(".ts"):
+                files.append((mtime, name, path))
+        for mtime, name, path in files:
+            if name not in served and name not in virtual and now - mtime > 60:
+                try:
+                    os.remove(path)
+                except Exception:
+                    pass
+        files = [f for f in files if os.path.exists(f[2])]
+        if len(files) > 160:  # حد أخير لحجم القرص
+            for mtime, name, path in sorted(files):
+                if len(files) <= 160:
+                    break
+                if name not in served:
+                    try:
+                        os.remove(path)
+                        files.remove((mtime, name, path))
+                    except Exception:
+                        pass
+    except Exception:
+        pass
+
+def last_segment_age(slug):
+    try:
+        outdir = os.path.join(OUT, slug)
+        mtimes = [os.path.getmtime(os.path.join(outdir, n))
+                  for n in os.listdir(outdir) if n.endswith(".ts")]
+        if mtimes:
+            return max(0, int(time.time() - max(mtimes)))
+    except Exception:
+        pass
+    return None
+
+def diag_out(slug, running, standby):
+    with lock:
+        d = dict(diag_for(slug))
+    d["state"] = ("فيديو التنبيه" if standby else "يعمل") if running else "متوقف"
+    d["last_segment_age"] = last_segment_age(slug)
+    if not d.get("last_error"):
+        d["last_error"] = last_ffmpeg_error(slug)
+    d.pop("starts", None)
+    return d
+
+def start(slug, reason="طلب مشاهد"):
     with lock:
         p = procs.get(slug)
         if p and p.poll() is None:
             last_seen[slug] = time.time()
             return True, "running"
+        d = diag_for(slug)
         running = sum(1 for x in procs.values() if x.poll() is None)
         if running >= MAX_CONCURRENT:
+            d["last_error"] = f"بلغ حد القنوات العاملة معًا ({MAX_CONCURRENT})"
             return False, f"max concurrent ({MAX_CONCURRENT}) reached"
         ch = find(slug)
         if not ch or (not ch.get("source") and not ch.get("standby")):
             return False, "channel not found"
         outdir = os.path.join(OUT, slug)
-        shutil.rmtree(outdir, ignore_errors=True)
-        os.makedirs(outdir, exist_ok=True)
+        os.makedirs(outdir, exist_ok=True)  # لا مسح: المقاطع القديمة تبقى للمشاهد
+        session = f"{int(time.time())}_{next(_session_counter)}"
+        seg_name = os.path.join(outdir, f"s{session}_%05d.ts")
+        flags = "omit_endlist+independent_segments+temp_file+program_date_time"
         if ch.get("standby"):
             cmd = [tool("ffmpeg"), "-nostdin", "-loglevel", "error",
                    "-loop", "1", "-framerate", "25", "-i", os.path.join(BASE, "slate.png"),
                    "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo",
-                   "-c:v", "libx264", "-preset", "veryfast", "-g", "150",
+                   "-c:v", "libx264", "-preset", "veryfast", "-g", "100",
                    "-c:a", "aac", "-shortest",
-                   "-f", "hls", "-hls_time", "6", "-hls_list_size", "10",
-                   "-hls_flags", "delete_segments+omit_endlist+independent_segments+temp_file+program_date_time",
-                   "-hls_segment_filename", os.path.join(outdir, f"index{int(time.time())}_%d.ts"),
+                   "-f", "hls", "-hls_time", "4", "-hls_list_size", "15",
+                   "-hls_flags", flags,
+                   "-hls_segment_filename", seg_name,
                    os.path.join(outdir, "index.m3u8")]
-            log = open(os.path.join(outdir, "ffmpeg.log"), "ab")
-            procs[slug] = subprocess.Popen(cmd, stdout=log, stderr=log); started_at[slug] = time.time()
-            last_seen[slug] = time.time()
-            return True, "standby"
-        cmd = [tool("ffmpeg"), "-nostdin", "-loglevel", "error",
-               "-reconnect", "1", "-reconnect_streamed", "1",
-               "-reconnect_delay_max", "5", "-reconnect_on_network_error", "1", "-reconnect_on_http_error", "4xx,5xx", "-rw_timeout", "15000000",
-               "-fflags", "+genpts+discardcorrupt+nobuffer", "-flags", "low_delay",
-               "-i", ch["source"],
-               "-c", "copy", "-avoid_negative_ts", "make_zero", "-muxdelay", "0", "-muxpreload", "0",
-               "-f", "hls", "-hls_time", "4",
-               "-hls_list_size", "15",
-               "-hls_flags", "delete_segments+omit_endlist+independent_segments+temp_file+program_date_time",
-               "-hls_segment_filename", os.path.join(outdir, f"index{int(time.time())}_%d.ts"),
-               os.path.join(outdir, "index.m3u8")]
-        log = open(os.path.join(outdir, "ffmpeg.log"), "ab")
-        procs[slug] = subprocess.Popen(cmd, stdout=log, stderr=log); started_at[slug] = time.time()
+        else:
+            cmd = [tool("ffmpeg"), "-nostdin", "-loglevel", "error",
+                   "-reconnect", "1", "-reconnect_streamed", "1",
+                   "-reconnect_delay_max", "5", "-reconnect_on_network_error", "1", "-reconnect_on_http_error", "4xx,5xx", "-rw_timeout", "15000000",
+                   "-fflags", "+genpts+discardcorrupt+nobuffer", "-flags", "low_delay",
+                   "-i", ch["source"],
+                   "-c", "copy", "-avoid_negative_ts", "make_zero", "-muxdelay", "0", "-muxpreload", "0",
+                   "-f", "hls", "-hls_time", "4",
+                   "-hls_list_size", "15",
+                   "-hls_flags", flags,
+                   "-hls_segment_filename", seg_name,
+                   os.path.join(outdir, "index.m3u8")]
+        log_path = os.path.join(outdir, "ffmpeg.log")
+        try:  # سجل محدود الحجم: آخره فقط يهمنا للتشخيص
+            if os.path.getsize(log_path) > 262144:
+                with open(log_path, "rb") as f:
+                    f.seek(-32768, os.SEEK_END)
+                    tail = f.read()
+                with open(log_path, "wb") as f:
+                    f.write(tail)
+        except Exception:
+            pass
+        try:
+            log = open(log_path, "ab")
+            procs[slug] = subprocess.Popen(cmd, stdout=log, stderr=log)
+        except Exception as e:
+            d["last_error"] = sanitize(f"تعذر بدء ffmpeg: {e}", slug)
+            d["state"] = "متوقف"
+            return False, "ffmpeg start failed"
+        st = stream_state(slug)
+        st["session"] = session
+        if st["segments"]:
+            st["pending_disc"] = True  # جلسة جديدة بعد مقاطع سابقة: علامة انقطاع
+        d["starts"] += 1
+        if d["starts"] > 1:
+            d["restarts"] += 1
+            d["last_reason"] = reason
+            d["last_restart_at"] = int(time.time())
+        d["state"] = "فيديو التنبيه" if ch.get("standby") else "يعمل"
+        started_at[slug] = time.time()
         last_seen[slug] = time.time()
-        return True, "started"
+        return True, "standby" if ch.get("standby") else "started"
 
-def stop(slug):
+def stop(slug, remove=False):
     with lock:
         p = procs.pop(slug, None)
         if p and p.poll() is None:
@@ -118,34 +319,48 @@ def stop(slug):
                 p.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 p.kill()
-        shutil.rmtree(os.path.join(OUT, slug), ignore_errors=True)
+        diag_for(slug)["state"] = "متوقف"
+        if remove:  # حذف قناة نهائيًا فقط يمسح مجلدها وحالتها
+            shutil.rmtree(os.path.join(OUT, slug), ignore_errors=True)
+            streams.pop(slug, None)
+            diag.pop(slug, None)
 
 def reaper():
     while True:
         time.sleep(5)
-        now = time.time()
-        for slug in list(procs):
-            p = procs.get(slug)
-            if p and p.poll() is not None:
-                procs.pop(slug, None)
-            elif p and now - last_seen.get(slug, now) <= IDLE_STOP:
-                # watchdog: frozen stream (no new segment for 12s) -> restart
-                pl = os.path.join(OUT, slug, "index.m3u8")
-                try:
-                    age = now - os.path.getmtime(pl)
-                except Exception:
-                    age = 0
-                if age > 12 and now - started_at.get(slug, 0) > 45:
-                    stop(slug); start(slug)
-            elif now - last_seen.get(slug, now) > IDLE_STOP:
-                ch = find(slug)
-                if not (ch and ch.get("warm")):
-                    stop(slug)
-        for ch in load():
-            if ch.get("warm"):
-                p = procs.get(ch["slug"])
-                if not p or p.poll() is not None:
-                    start(ch["slug"])
+        try:
+            now = time.time()
+            for slug in list(procs):
+                p = procs.get(slug)
+                if p and p.poll() is not None:
+                    procs.pop(slug, None)
+                    d = diag_for(slug)
+                    d["state"] = "متوقف"
+                    err = last_ffmpeg_error(slug)
+                    d["last_error"] = err or f"توقفت عملية ffmpeg برمز {p.returncode}"
+                elif p and now - last_seen.get(slug, now) <= IDLE_STOP:
+                    # watchdog: frozen stream (no new segment for 12s) -> restart
+                    pl = os.path.join(OUT, slug, "index.m3u8")
+                    try:
+                        age = now - os.path.getmtime(pl)
+                    except Exception:
+                        age = 0
+                    if age > 12 and now - started_at.get(slug, 0) > 45:
+                        stop(slug)
+                        start(slug, f"حارس التجمد: لا مقطع جديد منذ {int(age)} ثانية")
+                elif now - last_seen.get(slug, now) > IDLE_STOP:
+                    ch = find(slug)
+                    if not (ch and ch.get("warm")):
+                        stop(slug)
+            for ch in load():
+                if ch.get("warm"):
+                    p = procs.get(ch["slug"])
+                    if not p or p.poll() is not None:
+                        start(ch["slug"], "إبقاء دافئة")
+            for slug in list(streams):
+                cleanup_segments(slug)
+        except Exception:
+            continue  # خطأ في دورة لا يقتل الحارس
 
 def check_source(ch):
     """Probe source with ffprobe (short). Returns (ok, note)."""
@@ -161,6 +376,7 @@ def check_source(ch):
 
 def health_loop():
     while True:
+      try:
         for ch in load():
             p = procs.get(ch["slug"])
             if p and p.poll() is None:
@@ -175,7 +391,9 @@ def health_loop():
                 continue
             ok, note = check_source(ch)
             health[ch["slug"]] = {"ok": ok, "at": int(time.time()), "note": note}
-        time.sleep(900)
+      except Exception:
+        pass  # خطأ في دورة فحص لا يقتل الفحص كله
+      time.sleep(900)
 
 ADMIN_HTML = """<!doctype html><html lang=ar dir=rtl><meta charset=utf-8>
 <title>إدارة القنوات</title>
@@ -183,9 +401,9 @@ ADMIN_HTML = """<!doctype html><html lang=ar dir=rtl><meta charset=utf-8>
 input,button{padding:8px;border-radius:8px;border:1px solid #334;background:#131c2e;color:#fff}
 table{width:100%;border-collapse:collapse}td,th{padding:8px;border-bottom:1px solid #223;text-align:right}
 .ok{color:#4ade80}.bad{color:#f87171}</style>
-<h2>إدارة قنوات البث</h2><p>نسخة اللوحة: 2027-01-01 (4)</p>
+<h2>إدارة قنوات البث</h2><p>نسخة اللوحة: 2027-01-01 (5)</p>
 <p>رمز الإدارة: <input id=tok type=password> <button onclick=load()>عرض</button> <span id=msg></span></p>
-<table><thead><tr><th>الاسم</th><th>المسار</th><th>الحالة</th><th>يعمل الآن</th><th></th></tr></thead>
+<table><thead><tr><th>الاسم</th><th>المسار</th><th>الحالة</th><th>يعمل الآن</th><th>التشخيص</th><th></th></tr></thead>
 <tbody id=rows></tbody></table>
 <h3>إضافة / تعديل</h3>
 <p><input id=name placeholder="اسم القناة"> <input id=slugEl placeholder="slug">
@@ -203,11 +421,19 @@ table{width:100%;border-collapse:collapse}td,th{padding:8px;border-bottom:1px so
 const H=()=>({'X-Admin-Token':tok.value,'Content-Type':'application/json'});
 function busy(t){msg.textContent=t;document.querySelectorAll('button').forEach(b=>b.disabled=true)}
 function done(t){msg.textContent=t;document.querySelectorAll('button').forEach(b=>b.disabled=false)}
+function esc(s){return String(s||'').replace(/[&<>"']/g,m=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]))}
+function diagText(c){const d=c.diag||{};let t=esc(d.state||'');
+ if(d.last_segment_age!=null)t+='<br>آخر مقطع قبل '+d.last_segment_age+' ثانية';
+ t+='<br>إعادة التشغيل: '+(d.restarts||0);
+ if(d.last_reason)t+=' ('+esc(d.last_reason)+')';
+ if(d.last_error)t+='<br><span class=bad>آخر خطأ: '+esc(d.last_error)+'</span>';
+ return t}
 async function load(){busy('جارٍ التحميل…');try{const r=await fetch('api/channels',{headers:H()});
  const d=await r.json();if(!r.ok){done('الرمز غير صحيح أو مرفوض ('+r.status+')');return}done('عدد القنوات: '+d.length);cache=d;rows.innerHTML=d.map(c=>`<tr><td>${c.name}</td>
  <td>/${c.slug}/index.m3u8</td>
  <td class=${c.health&&c.health.ok?'ok':'bad'}>${c.health?c.health.note:'لم يُفحص'}</td>
  <td>${c.running?'نعم':'لا'}</td>
+ <td>${diagText(c)}</td>
  <td><button onclick=\"copyLink(\'${c.slug}\')\">نسخ رابط البث</button> <button onclick=\"edit('${c.slug}')\">تعديل</button> <button onclick=\"warm('${c.slug}')\">${c.warm?'دافئة ✓':'إبقاء دافئة'}</button> <button onclick=\"standby('${c.slug}')\">${c.standby?'فيديو التنبيه ✓':'فيديو التنبيه'}</button> <button onclick="del('${c.slug}')">حذف</button></td></tr>`).join('')}catch(e){done('تعذر الاتصال بالخادم: '+e)}}
 let editing=null, cache=[];
 async function edit(slug){const c=cache.find(x=>x.slug===slug);if(!c)return;
@@ -249,29 +475,75 @@ async function del(s){if(confirm('حذف '+s+'؟')){busy('جارٍ الحذف…
 </script></html>"""
 
 class H(BaseHTTPRequestHandler):
+    timeout = 30
     def log_message(self, *a):
         pass
 
-    def send_bytes(self, code, body, ctype="application/json; charset=utf-8"):
+    def send_bytes(self, code, body, ctype="application/json; charset=utf-8",
+                   cache="no-store"):
         if isinstance(body, (dict, list)):
             body = json.dumps(body, ensure_ascii=False).encode()
         elif isinstance(body, str):
             body = body.encode()
-        self.send_response(code)
-        self.send_header("Content-Type", ctype)
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Cache-Control", cache)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            pass  # مشاهد انقطع أثناء الإرسال: لا شيء يستحق قتل الخادم
+
+    def send_file(self, path, ctype, cache):
+        try:
+            size = os.path.getsize(path)
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Cache-Control", cache)
+            self.send_header("Content-Length", str(size))
+            self.end_headers()
+            with open(path, "rb") as f:  # على دفعات، لا تحميل المقطع كله في الذاكرة
+                while True:
+                    chunk = f.read(65536)
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        except FileNotFoundError:
+            self.send_bytes(404, {"error": "segment gone"})
+
+    def read_body(self):
+        try:
+            n = int(self.headers.get("Content-Length", 0))
+        except Exception:
+            return None
+        if n < 0 or n > 4000000:
+            return None
+        return self.rfile.read(n)
 
     def admin_ok(self):
         return bool(ADMIN_TOKEN) and (self.headers.get("X-Admin-Token") or '').strip() == ADMIN_TOKEN.strip()
 
     def do_GET(self):
+        try:
+            self._do_GET()
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        except Exception:
+            try:
+                self.send_bytes(500, {"error": "server error"})
+            except Exception:
+                pass
+
+    def _do_GET(self):
         path = urlparse(self.path).path
         if path == "/":
             return self.send_bytes(200, {"service": "pita-stream-system",
+                "version": "2027-01-01 (5)",
                 "channels": [c["slug"] for c in load()]})
         if path == "/admin":
             return self.send_bytes(200, ADMIN_HTML, "text/html; charset=utf-8")
@@ -281,10 +553,13 @@ class H(BaseHTTPRequestHandler):
             out = []
             for c in load():
                 p = procs.get(c["slug"])
-                out.append({**c, "running": bool(p and p.poll() is None),
-                            "health": health.get(c["slug"])})
+                running = bool(p and p.poll() is None)
+                out.append({**c, "running": running,
+                            "health": health.get(c["slug"]),
+                            "diag": diag_out(c["slug"], running,
+                                             bool(c.get("standby")))})
             return self.send_bytes(200, out)
-        m = re.match(r"^/([a-z0-9_-]+)/(index\.m3u8|index[\d_]+\.ts)$", path)
+        m = re.match(r"^/([a-z0-9_-]+)/(index\.m3u8|[a-z0-9_-]+\.ts)$", path)
         if m:
             slug, fname = m.groups()
             if not find(slug):
@@ -293,35 +568,54 @@ class H(BaseHTTPRequestHandler):
             if not ok:
                 return self.send_bytes(503, {"error": note})
             last_seen[slug] = time.time()
-            fpath = os.path.join(OUT, slug, fname)
-            for _ in range(60):  # wait up to ~30s; playlist needs 2 segments
-                if os.path.exists(fpath) and os.path.getsize(fpath) > 0:
-                    if fname.endswith(".ts"):
+            if fname.endswith(".m3u8"):
+                text, count = served_playlist(slug)
+                for _ in range(60):  # انتظر مقطعين عند البدء البارد، حتى ~30 ثانية
+                    if count >= 2:
                         break
-                    with open(fpath, "rb") as pf:
-                        if pf.read().count(b".ts") >= 2:
-                            break
+                    p = procs.get(slug)
+                    if count >= 1 and (not p or p.poll() is not None):
+                        break  # قدّم ما عندنا؛ إعادة التشغيل في الطلب التالي
+                    time.sleep(0.5)
+                    text, count = served_playlist(slug)
+                if count == 0:
+                    return self.send_bytes(502, {"error": "source not producing segments"})
+                return self.send_bytes(200, text,
+                                       "application/vnd.apple.mpegurl",
+                                       cache="no-store")
+            fpath = os.path.join(OUT, slug, fname)
+            for _ in range(16):  # مقطع مذكور في القائمة يكتمل فورًا عادة
+                if os.path.exists(fpath) and os.path.getsize(fpath) > 0:
+                    break
                 time.sleep(0.5)
             if not os.path.exists(fpath):
-                return self.send_bytes(502, {"error": "source not producing segments"})
-            with open(fpath, "rb") as f:
-                data = f.read()
-            ctype = ("application/vnd.apple.mpegurl" if fname.endswith(".m3u8")
-                     else "video/mp2t")
-            return self.send_bytes(200, data, ctype)
+                return self.send_bytes(404, {"error": "segment gone"})
+            # اسم المقطع فريد لكل جلسة ولا يتغير محتواه: قابل للكاش بقوة
+            return self.send_file(fpath, "video/mp2t",
+                                  "public, max-age=3600, immutable")
         return self.send_bytes(404, {"error": "not found"})
 
     def do_POST(self):
-        with reg_lock:
-            self._do_POST()
+        try:
+            with reg_lock:
+                self._do_POST()
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        except Exception:
+            try:
+                self.send_bytes(500, {"error": "server error"})
+            except Exception:
+                pass
 
     def _do_POST(self):
         if urlparse(self.path).path == "/api/warm":
             if not self.admin_ok():
                 return self.send_bytes(401, {"error": "admin token required"})
-            n = int(self.headers.get("Content-Length", 0))
+            raw = self.read_body()
+            if raw is None:
+                return self.send_bytes(413, {"error": "body too large"})
             try:
-                slug = json.loads(self.rfile.read(n)).get("slug", "")
+                slug = json.loads(raw).get("slug", "")
             except Exception:
                 return self.send_bytes(400, {"error": "bad json"})
             chans = load(); found = None
@@ -332,14 +626,16 @@ class H(BaseHTTPRequestHandler):
                 return self.send_bytes(404, {"error": "channel not found"})
             save(chans)
             if found["warm"]:
-                start(slug)
+                start(slug, "إبقاء دافئة")
             return self.send_bytes(200, {"slug": slug, "warm": found["warm"]})
         if urlparse(self.path).path == "/api/standby":
             if not self.admin_ok():
                 return self.send_bytes(401, {"error": "admin token required"})
-            n = int(self.headers.get("Content-Length", 0))
+            raw = self.read_body()
+            if raw is None:
+                return self.send_bytes(413, {"error": "body too large"})
             try:
-                slug = json.loads(self.rfile.read(n)).get("slug", "")
+                slug = json.loads(raw).get("slug", "")
             except Exception:
                 return self.send_bytes(400, {"error": "bad json"})
             chans = load(); found = None
@@ -348,14 +644,17 @@ class H(BaseHTTPRequestHandler):
                     c["standby"] = not c.get("standby"); found = c
             if not found:
                 return self.send_bytes(404, {"error": "channel not found"})
-            save(chans); stop(slug); start(slug)
+            save(chans); stop(slug)
+            start(slug, "فيديو التنبيه" if found["standby"] else "عودة إلى المصدر")
             return self.send_bytes(200, {"slug": slug, "standby": found["standby"]})
         if urlparse(self.path).path == "/api/import":
             if not self.admin_ok():
                 return self.send_bytes(401, {"error": "admin token required"})
-            n = int(self.headers.get("Content-Length", 0))
+            raw = self.read_body()
+            if raw is None:
+                return self.send_bytes(413, {"error": "body too large"})
             try:
-                body = json.loads(self.rfile.read(n))
+                body = json.loads(raw)
             except Exception:
                 return self.send_bytes(400, {"error": "bad json"})
             chans = load(); added = skipped = 0; changed = []
@@ -399,14 +698,17 @@ class H(BaseHTTPRequestHandler):
                 stop(slug)
             for c in chans:  # restored warm channels start at once, not on first view
                 if c.get("warm"):
-                    start(c["slug"])
+                    start(c["slug"], "استيراد القائمة")
             return self.send_bytes(200, {"added": added, "skipped": skipped})
         if urlparse(self.path).path != "/api/channels":
             return self.send_bytes(404, {"error": "not found"})
         if not self.admin_ok():
             return self.send_bytes(401, {"error": "admin token required"})
+        raw = self.read_body()
+        if raw is None:
+            return self.send_bytes(413, {"error": "body too large"})
         try:
-            body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
+            body = json.loads(raw)
         except Exception:
             return self.send_bytes(400, {"error": "bad json"})
         slug = (body.get("slug") or "").strip().lower()
@@ -434,15 +736,23 @@ class H(BaseHTTPRequestHandler):
                         if i == idx or c.get("slug") != slug]
         save(channels)
         if old and old.get("slug") != slug:
-            stop(old["slug"])
+            stop(old["slug"], remove=True)
         stop(slug)  # restart with new source on next request
         if entry["warm"]:
-            start(slug)
+            start(slug, "تعديل القناة")
         return self.send_bytes(200, {"saved": slug, "url": f"/{slug}/index.m3u8"})
 
     def do_DELETE(self):
-        with reg_lock:
-            self._do_DELETE()
+        try:
+            with reg_lock:
+                self._do_DELETE()
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        except Exception:
+            try:
+                self.send_bytes(500, {"error": "server error"})
+            except Exception:
+                pass
 
     def _do_DELETE(self):
         m = re.match(r"^/api/channels/([a-z0-9_-]+)$", urlparse(self.path).path)
@@ -452,7 +762,7 @@ class H(BaseHTTPRequestHandler):
             return self.send_bytes(401, {"error": "admin token required"})
         slug = m.group(1)
         save([c for c in load() if c.get("slug") != slug])
-        stop(slug)
+        stop(slug, remove=True)
         return self.send_bytes(200, {"deleted": slug})
 
 if __name__ == "__main__":
@@ -467,4 +777,11 @@ if __name__ == "__main__":
     threading.Thread(target=reaper, daemon=True).start()
     threading.Thread(target=health_loop, daemon=True).start()
     print(f"pita-stream-system on :{PORT} max={MAX_CONCURRENT} idle={IDLE_STOP}s")
-    ThreadingHTTPServer(("0.0.0.0", PORT), H).serve_forever()
+    class Server(ThreadingHTTPServer):
+        daemon_threads = True
+        request_queue_size = 128
+        allow_reuse_address = True
+    try:
+        Server(("0.0.0.0", PORT), H).serve_forever()
+    except KeyboardInterrupt:
+        pass
