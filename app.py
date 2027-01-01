@@ -73,25 +73,44 @@ def diag_for(slug):
                                   "state": "متوقف"})
 
 def sanitize(text, slug=""):
-    """آخر خطأ للوحة: بلا رابط مصدر ولا رمز إدارة أبدًا."""
+    """آخر خطأ للوحة: بلا رابط مصدر ولا رمز إدارة ولا مسار خادم كامل."""
     text = str(text or "")
     ch = find(slug) if slug else None
     if ch and ch.get("source"):
         text = text.replace(ch["source"], "[رابط مصدر محذوف]")
     if ADMIN_TOKEN:
         text = text.replace(ADMIN_TOKEN, "[رمز محذوف]")
-    text = re.sub(r"https?://\S+", "[رابط محذوف]", text)
+    text = re.sub(r"[a-zA-Z][a-zA-Z0-9+.-]*://\S+", "[رابط محذوف]", text)
+    text = re.sub(r"\b\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?\b", "[عنوان محذوف]", text)
+    # مسار خادم كامل -> اسم الملف فقط؛ اللوحة لا تحتاج بنية قرص الخادم
+    text = re.sub(r"(?<![\w.-])/(?:[^\s:'\"()]+/)+([^\s:'\"()/]+)",
+                  r"\1", text)
+    text = re.sub(r"[A-Za-z]:\\(?:[^\s:'\"()]+\\)+([^\s:'\"()\\]+)",
+                  r"\1", text)
+    text = re.sub(r"\[[^\]]* @ 0x[0-9a-fA-F]+\]\s*", "", text)
     return text.strip()[:220]
 
+# رسائل حميدة لا تعني أن البث مكسور؛ عرضها بالأحمر يضلّل فقط
+BENIGN_LOG = ("failed to delete old segment",)
+
 def last_ffmpeg_error(slug):
+    """آخر خطأ حقيقي من جلسة ffmpeg الحالية فقط.
+
+    السجل يُبدأ من جديد عند كل جلسة (انظر start)، فلا يتسرّب خطأ
+    جلسة أو نسخة سابقة إلى اللوحة كأنه حالي.
+    """
     try:
         with open(os.path.join(OUT, slug, "ffmpeg.log"), "rb") as f:
             f.seek(0, os.SEEK_END)
             f.seek(max(0, f.tell() - 8192))
             lines = f.read().decode("utf-8", "replace").splitlines()
         for line in reversed(lines):
-            if line.strip():
-                return sanitize(line, slug)
+            s = line.strip()
+            if not s or s.startswith("# PITA session"):
+                continue
+            if any(b in s.lower() for b in BENIGN_LOG):
+                continue
+            return sanitize(s, slug)
     except Exception:
         pass
     return ""
@@ -229,11 +248,18 @@ def last_segment_age(slug):
     return None
 
 def diag_out(slug, running, standby):
+    age = last_segment_age(slug)
+    fresh = running and age is not None and age <= 12
     with lock:
-        d = dict(diag_for(slug))
+        stored = diag_for(slug)
+        if fresh:
+            stored["last_error"] = ""  # تعمل ومقاطعها حديثة: لا خطأ حالي
+        d = dict(stored)
     d["state"] = ("فيديو التنبيه" if standby else "يعمل") if running else "متوقف"
-    d["last_segment_age"] = last_segment_age(slug)
-    if not d.get("last_error"):
+    d["last_segment_age"] = age
+    # لا نقرأ السجل إلا لجلسة بدأت في هذه العملية؛ سجل ما قبل إعادة
+    # تشغيل الخادم قديم ولا يصف الحالة الحالية.
+    if not fresh and not d.get("last_error") and d.get("starts"):
         d["last_error"] = last_ffmpeg_error(slug)
     d.pop("starts", None)
     return d
@@ -280,17 +306,12 @@ def start(slug, reason="طلب مشاهد"):
                    "-hls_segment_filename", seg_name,
                    os.path.join(outdir, "index.m3u8")]
         log_path = os.path.join(outdir, "ffmpeg.log")
-        try:  # سجل محدود الحجم: آخره فقط يهمنا للتشخيص
-            if os.path.getsize(log_path) > 262144:
-                with open(log_path, "rb") as f:
-                    f.seek(-32768, os.SEEK_END)
-                    tail = f.read()
-                with open(log_path, "wb") as f:
-                    f.write(tail)
-        except Exception:
-            pass
         try:
-            log = open(log_path, "ab")
+            # سجل جديد لكل جلسة مع علامة بدايتها: خطأ جلسة سابقة لا
+            # يظهر في اللوحة كأنه خطأ حالي، وحجمه يبقى محدودًا بجلسة واحدة.
+            log = open(log_path, "wb")
+            log.write(f"# PITA session {session} {reason}\n".encode("utf-8"))
+            log.flush()
             procs[slug] = subprocess.Popen(cmd, stdout=log, stderr=log)
         except Exception as e:
             d["last_error"] = sanitize(f"تعذر بدء ffmpeg: {e}", slug)
@@ -301,6 +322,7 @@ def start(slug, reason="طلب مشاهد"):
         if st["segments"]:
             st["pending_disc"] = True  # جلسة جديدة بعد مقاطع سابقة: علامة انقطاع
         d["starts"] += 1
+        d["last_error"] = ""  # جلسة جديدة: خطأ السابقة لم يعد حاليًا
         if d["starts"] > 1:
             d["restarts"] += 1
             d["last_reason"] = reason
@@ -401,7 +423,7 @@ ADMIN_HTML = """<!doctype html><html lang=ar dir=rtl><meta charset=utf-8>
 input,button{padding:8px;border-radius:8px;border:1px solid #334;background:#131c2e;color:#fff}
 table{width:100%;border-collapse:collapse}td,th{padding:8px;border-bottom:1px solid #223;text-align:right}
 .ok{color:#4ade80}.bad{color:#f87171}</style>
-<h2>إدارة قنوات البث</h2><p>نسخة اللوحة: 2027-01-01 (5)</p>
+<h2>إدارة قنوات البث</h2><p>نسخة اللوحة: 2027-01-01 (6)</p>
 <p>رمز الإدارة: <input id=tok type=password> <button onclick=load()>عرض</button> <span id=msg></span></p>
 <table><thead><tr><th>الاسم</th><th>المسار</th><th>الحالة</th><th>يعمل الآن</th><th>التشخيص</th><th></th></tr></thead>
 <tbody id=rows></tbody></table>
@@ -543,7 +565,7 @@ class H(BaseHTTPRequestHandler):
         path = urlparse(self.path).path
         if path == "/":
             return self.send_bytes(200, {"service": "pita-stream-system",
-                "version": "2027-01-01 (5)",
+                "version": "2027-01-01 (6)",
                 "channels": [c["slug"] for c in load()]})
         if path == "/admin":
             return self.send_bytes(200, ADMIN_HTML, "text/html; charset=utf-8")
